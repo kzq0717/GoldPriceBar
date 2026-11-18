@@ -39,7 +39,7 @@ int eodHorizonSeconds(const QString& src, const QDateTime& now = QDateTime::curr
         return 3600;
     }
     const qint64 secs = now.secsTo(endDt);
-    return static_cast<int>(qBound<qint64>(3600, secs, 50400));
+    return static_cast<int>(qBound(3600LL, secs, 50400LL));
 }
 
 goldsdk::ForecastContext buildForecastContext(const QString& src,
