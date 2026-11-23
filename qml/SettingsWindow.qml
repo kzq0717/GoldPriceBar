@@ -1422,7 +1422,7 @@ Window {
 
                                 DarkCheckBox {
                                     id: chkAutoSimulateTrading
-                                    text: "🤖 决策算法联动自动模拟交易 (触发买卖信号时自动记账调仓)"
+                                    text: "🤖 决策算法联动自动模拟交易 (仅限算法自建仓位自动调仓，严格保护手动持仓)"
                                 }
 
                                 Item { Layout.fillWidth: true }

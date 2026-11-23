@@ -37,7 +37,7 @@
 #include <QQuickWindow>
 
 QmlBridge::QmlBridge(PriceService *priceService, QObject *parent)
-    : QObject(parent), m_priceService(priceService)
+    : QObject(parent), m_priceService(priceService), m_appStartTimeMs(QDateTime::currentMSecsSinceEpoch())
 {
     if (m_priceService) {
         connect(m_priceService, &PriceService::priceUpdated, this, &QmlBridge::onPriceUpdated);
@@ -1735,7 +1735,13 @@ void QmlBridge::evaluateDecision(double price) {
                     const double hardStopLossPrice = posCost - qMax(3.8, effAtr * 0.75);
                     const double supportBreakTolerance = qBound(1.8, effAtr * 0.35, 3.5);
                     const bool breakDailySupport = (predLow > 0.0 && price < predLow - supportBreakTolerance && isBreakingNewLow);
-                    if (price <= hardStopLossPrice || breakDailySupport) {
+
+                    // 关键反向指标防护：若日内预期向上反弹空间充足（>= max(6.0, ATR*0.6)）或现价已进入日内预测低点支撑带，
+                    // 说明属于极端超跌区域，严禁给出“破位止损”诱导或执行地板割肉！
+                    const bool hasLargeReboundRoom = (predHigh > 0.0 && (predHigh - price >= qMax(6.0, effAtr * 0.6)));
+                    const bool isNearDailySupportZone = (predLow > 0.0 && price <= predLow + zoneTol * 1.2);
+
+                    if ((price <= hardStopLossPrice || breakDailySupport) && !hasLargeReboundRoom && !isNearDailySupportZone) {
                         level = 5;
                         tag = tr("⚠️ 破位止损·防守减仓");
                         color = QStringLiteral("#FF7875");
@@ -1745,6 +1751,17 @@ void QmlBridge::evaluateDecision(double price) {
                                      .arg(posCost, 0, 'f', 2)
                                      .arg(hardStopLossPrice, 0, 'f', 2)
                                      .arg(predLow, 0, 'f', 2);
+                    } else if (hasLargeReboundRoom || isNearDailySupportZone) {
+                        // 超跌防护：杜绝地板割肉，提示等待反抽阻力位
+                        level = 4;
+                        tag = tr("📉 超跌蓄势·耐心等反弹");
+                        color = QStringLiteral("#FAAD14");
+                        bg = QStringLiteral("#352814");
+                        advice = tr("现价 %1 虽低于持仓成本 %2，但已触及日内推演低位支撑区（参考支撑 %3，预期反弹目标 %4），空间上严重超跌，严禁地板盲目割肉，耐心等待反抽阻力位后再做防御减仓。")
+                                     .arg(price, 0, 'f', 2)
+                                     .arg(posCost, 0, 'f', 2)
+                                     .arg(predLow, 0, 'f', 2)
+                                     .arg(predHigh, 0, 'f', 2);
                     } else {
                         // 尚在成本波动缓冲区内，仅做持仓防守预警，杜绝因 15 分钟级微观杂波频繁割肉损耗手续费
                         level = 4;
@@ -2089,7 +2106,7 @@ void QmlBridge::evaluateDecision(double price) {
                             .arg(m_decisionMetricsText)
                             .arg(m_decisionSessionText)
                             .arg(feeLine);
-    checkAutoSimulateTrading(price, level, tag);
+    checkAutoSimulateTrading(price, level, tag, static_cast<int>(pts.size()));
     emit decisionChanged();
 
     // 当出现重要决策级别 (触及高点/低点/计划价) 时推送托盘通知
@@ -2475,11 +2492,23 @@ double QmlBridge::positionCost() const {
     return AppSettings::instance().positionCost();
 }
 
+double QmlBridge::autoPositionGrams() const {
+    return AppSettings::instance().autoPositionGrams();
+}
+
+double QmlBridge::autoPositionCost() const {
+    return AppSettings::instance().autoPositionCost();
+}
+
 QString QmlBridge::positionSummaryText() const {
     const double g = positionGrams();
     const double c = positionCost();
+    const double ag = autoPositionGrams();
     if (g <= 0.0) return tr("当前空仓 (0g)");
-    return tr("持仓 %1g · 成本 %2元/g").arg(g, 0, 'f', 2).arg(c, 0, 'f', 2);
+    if (ag > 0.0) {
+        return tr("总持仓 %1g (自动 %2g) · 成本 %3元/g").arg(g, 0, 'f', 1).arg(ag, 0, 'f', 1).arg(c, 0, 'f', 2);
+    }
+    return tr("持仓 %1g (纯手动) · 成本 %2元/g").arg(g, 0, 'f', 2).arg(c, 0, 'f', 2);
 }
 
 void QmlBridge::openSimulatedTradesWindow() {
@@ -2510,7 +2539,7 @@ void QmlBridge::toggleSimulatedTradesWindow() {
     openSimulatedTradesWindow();
 }
 
-bool QmlBridge::executeSimulatedTrade(const QString &action, double grams, const QString &customNote) {
+bool QmlBridge::executeSimulatedTrade(const QString &action, double grams, const QString &customNote, bool isAutoTrade) {
     if (m_price <= 0.0) return false;
     const double price = m_price;
     const QString src = AppSettings::instance().dataSource();
@@ -2523,8 +2552,14 @@ bool QmlBridge::executeSimulatedTrade(const QString &action, double grams, const
 
     double oldGrams = AppSettings::instance().positionGrams();
     double oldCost = AppSettings::instance().positionCost();
+    double oldAutoGrams = AppSettings::instance().autoPositionGrams();
+    double oldAutoCost = AppSettings::instance().autoPositionCost();
+
     double newGrams = oldGrams;
     double newCost = oldCost;
+    double newAutoGrams = oldAutoGrams;
+    double newAutoCost = oldAutoCost;
+
     double realizedPnl = 0.0;
     double grossAmount = 0.0;
     double fee = 0.0;
@@ -2538,6 +2573,15 @@ bool QmlBridge::executeSimulatedTrade(const QString &action, double grams, const
         } else {
             newCost = (oldGrams * oldCost + grossAmount + fee) / newGrams;
         }
+
+        if (isAutoTrade) {
+            newAutoGrams = oldAutoGrams + tradeGrams;
+            if (oldAutoGrams <= 0.0 || oldAutoCost <= 0.0) {
+                newAutoCost = (grossAmount + fee) / tradeGrams;
+            } else {
+                newAutoCost = (oldAutoGrams * oldAutoCost + grossAmount + fee) / newAutoGrams;
+            }
+        }
         realizedPnl = 0.0;
     } else if (action.toUpper() == QStringLiteral("SELL")) {
         if (oldGrams <= 0.0) {
@@ -2546,12 +2590,27 @@ bool QmlBridge::executeSimulatedTrade(const QString &action, double grams, const
             }
             return false;
         }
+
+        // 核心保护：自动策略只能卖出由自动策略建仓买入的份额，绝对不能碰用户的任何手动持仓！
+        if (isAutoTrade) {
+            if (oldAutoGrams <= 0.0001) {
+                Logger::warn(QStringLiteral("AutoTrade skipped SELL: auto-position is 0g. Manual positions (%1g) are strictly protected.")
+                                 .arg(oldGrams));
+                return false;
+            }
+            tradeGrams = qMin(tradeGrams, oldAutoGrams);
+        }
+
+        tradeGrams = qMin(tradeGrams, oldGrams);
         m_lastSellAdviceMs = QDateTime::currentMSecsSinceEpoch();
         m_consecutiveBuyTicks = 0;
-        tradeGrams = qMin(tradeGrams, oldGrams);
         grossAmount = price * tradeGrams;
         fee = grossAmount * sellFeeRate;
-        realizedPnl = (price - oldCost) * tradeGrams - fee;
+
+        // 平仓收益核算：自动卖出按自动成本核算盈亏；手动卖出按综合成本核算
+        const double costForPnl = (isAutoTrade && oldAutoCost > 0.0) ? oldAutoCost : oldCost;
+        realizedPnl = (price - costForPnl) * tradeGrams - fee;
+
         newGrams = oldGrams - tradeGrams;
         if (newGrams <= 0.0001) {
             newGrams = 0.0;
@@ -2559,12 +2618,33 @@ bool QmlBridge::executeSimulatedTrade(const QString &action, double grams, const
         } else {
             newCost = oldCost;
         }
+
+        if (isAutoTrade) {
+            newAutoGrams = oldAutoGrams - tradeGrams;
+            if (newAutoGrams <= 0.0001) {
+                newAutoGrams = 0.0;
+                newAutoCost = 0.0;
+            } else {
+                newAutoCost = oldAutoCost;
+            }
+        } else {
+            // 手动卖出时，若总持仓低于自动策略持仓，同步缩减自动策略持仓上限
+            if (newAutoGrams > newGrams) {
+                newAutoGrams = newGrams;
+                if (newAutoGrams <= 0.0001) {
+                    newAutoGrams = 0.0;
+                    newAutoCost = 0.0;
+                }
+            }
+        }
     } else {
         return false;
     }
 
     AppSettings::instance().setPositionGrams(newGrams);
     AppSettings::instance().setPositionCost(newCost);
+    AppSettings::instance().setAutoPositionGrams(newAutoGrams);
+    AppSettings::instance().setAutoPositionCost(newAutoCost);
     AppSettings::instance().save();
 
     SimulatedTradeEntry entry;
@@ -2584,6 +2664,7 @@ bool QmlBridge::executeSimulatedTrade(const QString &action, double grams, const
 
     updatePnL(price);
     emit positionChanged();
+    emit autoPositionChanged();
     emit simulatedTradesUpdated();
     emit simulatedTradeExecuted(action.toUpper(), price, tradeGrams, realizedPnl, decisionTag);
 
@@ -2645,22 +2726,46 @@ double QmlBridge::getTotalRealizedPnl() const {
 
 void QmlBridge::clearSimulatedTrades() {
     ExtremeDatabase::instance().clearSimulatedTrades();
+    AppSettings::instance().setAutoPositionGrams(0.0);
+    AppSettings::instance().setAutoPositionCost(0.0);
+    AppSettings::instance().save();
+    emit autoPositionChanged();
     emit simulatedTradesUpdated();
 }
 
-void QmlBridge::checkAutoSimulateTrading(double price, int level, const QString &tag) {
+void QmlBridge::checkAutoSimulateTrading(double price, int level, const QString &tag, int sampleCount) {
     if (!AppSettings::instance().autoSimulateTrading() || price <= 0.0) return;
     if (AppSettings::instance().isInQuietHours()) return;
 
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+
+    // 1. 软件冷启动保护：启动后前 3 分钟内处于数据加载与推演生成期，严禁执行自动交易
+    if (m_appStartTimeMs > 0 && (nowMs - m_appStartTimeMs < 3 * 60 * 1000)) {
+        return;
+    }
+
+    // 2. 采样点数量核验：分时点不足 12 点时禁止交易，避免启动时 actLow == price 导致的假破位误触发
+    if (sampleCount < 12) {
+        return;
+    }
+
+    // 3. 当日推演数据就绪核验：必须具备当日有效的推演极值区间
+    const auto lastFc = ForecastService::instance().lastForecast();
+    if (!lastFc.valid || lastFc.timestamp.date() != QDate::currentDate()) {
+        return;
+    }
+
     const qint64 kMinAutoTradeIntervalMs = 20 * 60 * 1000;
     if (m_lastAutoTradeMs > 0 && (nowMs - m_lastAutoTradeMs < kMinAutoTradeIntervalMs)) {
         return; // 严格执行20分钟交易冷却间隔，杜绝因微小价差穿透冷却期
     }
 
     const double currentGrams = AppSettings::instance().positionGrams();
+    const double autoGrams = AppSettings::instance().autoPositionGrams();
     const double batchGrams = AppSettings::instance().simulateTradeBatchGrams();
-    const double posCost = AppSettings::instance().positionCost();
+    const double posCost = (autoGrams > 0.0 && AppSettings::instance().autoPositionCost() > 0.0)
+                               ? AppSettings::instance().autoPositionCost()
+                               : AppSettings::instance().positionCost();
     const QString src = AppSettings::instance().dataSource();
     const double feeRate = (src == QStringLiteral("gj") || src == QStringLiteral("xau")) ? 0.0 : AppSettings::instance().feeRate();
     const double fullCycleFee = price * feeRate; // 买入0费率，仅卖出扣除 0.4%
@@ -2673,10 +2778,10 @@ void QmlBridge::checkAutoSimulateTrading(double price, int level, const QString 
     }
 
     const bool isBuySignal = (level == 3) && (tag.contains(QStringLiteral("买入")) || tag.contains(QStringLiteral("建仓")));
-    const bool isSellSignal = (level == 5 && currentGrams > 0.0) ||
-                             (level == 4 && tag.contains(QStringLiteral("高点已现·防守保护")) && currentGrams > 0.0);
+    // 核心安全红线：自动交易只能卖出由自动策略建仓的持仓(autoGrams > 0)，严禁触碰用户的任何手动持仓！
+    const bool isSellSignal = (autoGrams > 0.0) &&
+                             ((level == 5) || (level == 4 && tag.contains(QStringLiteral("高点已现·防守保护"))));
 
-    const auto lastFc = ForecastService::instance().lastForecast();
     const auto sentiment = SentimentService::instance().recentMarketImpact();
 
     // 买入前进行宏观大势、消息面与空间费损核验
@@ -2712,12 +2817,29 @@ void QmlBridge::checkAutoSimulateTrading(double price, int level, const QString 
         m_lastAutoTradeDecisionTag = tag;
         m_lastAutoTradeAction = QStringLiteral("BUY");
         executeSimulatedTrade(QStringLiteral("BUY"), batchGrams,
-                              tr("决策算法【%1】触发自动模拟买入").arg(tag));
+                              tr("决策算法【%1】触发自动模拟买入").arg(tag), true);
     } else if (isSellSignal && m_lastAutoTradeDecisionTag != tag) {
-        // 卖出过滤：
-        // 1. 止盈类操作：必须确保扣费后处于真实净收益盈利状态
+        const double curAtr = ExtremeDatabase::instance().computeAtr(10, src);
+        const double effAtr = curAtr > 0.1 ? curAtr : (price > 1000.0 ? 25.0 : 4.0);
+
+        // 卖出过滤 1：严禁地板割肉！
+        // 若当日预测高点仍有充裕反弹空间（>= max(6.0, ATR*0.5)），说明处于日内极低超跌区，必须等待反抽，严禁在底部恐慌割肉！
+        if (m_predHigh > 0.0 && (m_predHigh - price >= qMax(6.0, effAtr * 0.5))) {
+            Logger::info(QStringLiteral("AutoTrade skipped SELL on oversold rebound expectation: price (%1), predHigh (%2), upside (%3)")
+                             .arg(price).arg(m_predHigh).arg(m_predHigh - price));
+            return;
+        }
+
+        // 卖出过滤 2：若现价处于日内预测低点附近（支撑位带内），坚决禁止地板止损！
+        if (m_predLow > 0.0 && price <= m_predLow + qMax(2.0, effAtr * 0.25)) {
+            Logger::info(QStringLiteral("AutoTrade skipped SELL: price (%1) is near daily predicted support (%2), floor stop-loss prohibited.")
+                             .arg(price).arg(m_predLow));
+            return;
+        }
+
+        // 卖出过滤 3：止盈类操作：必须确保扣费后处于真实净收益盈利状态
         const bool isProfitTaking = tag.contains(QStringLiteral("止盈")) || tag.contains(QStringLiteral("冲高受阻"));
-        if (isProfitTaking && currentGrams > 0.0 && posCost > 0.0) {
+        if (isProfitTaking && posCost > 0.0) {
             if (price <= breakEvenPrice + 0.10) {
                 Logger::info(QStringLiteral("AutoTrade skipped SELL on take-profit: price (%1) <= breakEvenPrice (%2)")
                                  .arg(price).arg(breakEvenPrice));
@@ -2725,11 +2847,9 @@ void QmlBridge::checkAutoSimulateTrading(double price, int level, const QString 
             }
         }
 
-        // 2. 防守减仓 / 止损类操作：必须经过硬止损线或日线支撑跌破核验，杜绝 15 分钟级微观杂波频繁割肉
+        // 卖出过滤 4：防守减仓 / 止损类操作：必须经过硬止损线或日线支撑跌破核验，杜绝 15 分钟级微观杂波频繁割肉
         const bool isDefensiveSell = tag.contains(QStringLiteral("破位")) || tag.contains(QStringLiteral("防守")) || tag.contains(QStringLiteral("失效"));
-        if (isDefensiveSell && currentGrams > 0.0 && posCost > 0.0) {
-            const double curAtr = ExtremeDatabase::instance().computeAtr(10, src);
-            const double effAtr = curAtr > 0.1 ? curAtr : 4.0;
+        if (isDefensiveSell && posCost > 0.0) {
             const double hardStopLossPrice = posCost - qMax(3.8, effAtr * 0.75);
             const double supportBreakTolerance = qBound(1.8, effAtr * 0.35, 3.5);
             const bool breakDailySupport = (m_predLow > 0.0 && price < m_predLow - supportBreakTolerance);
@@ -2746,31 +2866,21 @@ void QmlBridge::checkAutoSimulateTrading(double price, int level, const QString 
         m_lastAutoTradeAction = QStringLiteral("SELL");
         m_lastSellAdviceMs = nowMs;
 
-        // 梯级减仓机制：彻底废弃“一旦破位就全仓100%市价割肉”的极端恶劣逻辑！
-        // 区分常规防守（减仓 50% 或 1个 batch，保留底仓抗洗盘，节省一半手续费） vs 灾难性深跌（亏损 > max(5.0, ATR*1.0) 时全额清仓止损）
+        // 梯级减仓机制：彻底废弃“100%全额清仓割肉”的极端机制！
+        // 1. 移动止盈（锁定盈利）：如果浮盈充足，允许将自动持仓全额落袋
+        // 2. 其它任何防守/止损：每次最多减仓 1 个 batchGrams（或最多 autoGrams 的 50%），保留至少 50% 底仓抗洗盘
+        // 且卖出克数绝对不超过自动策略自身持仓 (autoGrams)，绝不触碰手动持仓！
         double sellG = batchGrams;
-        const double curAtr = ExtremeDatabase::instance().computeAtr(10, src);
-        const double effAtr = curAtr > 0.1 ? curAtr : 4.0;
-        const double catastrophicStopPrice = posCost - qMax(5.0, effAtr * 1.0);
-        const bool isCatastrophic = (posCost > 0.0 && price <= catastrophicStopPrice);
-
-        if (tag.contains(QStringLiteral("移动止盈"))) {
-            // 移动止盈锁定正收益：全仓获利了结
-            sellG = currentGrams;
-        } else if (isCatastrophic) {
-            // 灾难性深跌：全仓硬止损，阻断深套破产风险
-            sellG = currentGrams;
-            Logger::warn(QStringLiteral("AutoTrade triggered CATASTROPHIC stop-loss: price (%1) <= catastrophicStopPrice (%2), sell all %3g")
-                             .arg(price).arg(catastrophicStopPrice).arg(currentGrams));
+        if (tag.contains(QStringLiteral("移动止盈")) && price > breakEvenPrice) {
+            sellG = autoGrams;
         } else {
-            // 常规防守减仓：梯级减仓 50%（或至少 1 个 batchGrams，至多留下一半底仓）
-            // 既有效降低风险敞口、减少一半手续费，又避免因假摔或下影线插针被“一次性全额洗劫在最低点”
-            sellG = qMin(currentGrams, qMax(batchGrams, qRound(currentGrams * 0.5 * 100.0) / 100.0));
-            Logger::info(QStringLiteral("AutoTrade triggered GRADUATED defensive reduction: sell %1g out of %2g (50% risk-reduction)")
-                             .arg(sellG).arg(currentGrams));
+            sellG = qMin(autoGrams, qMax(batchGrams, qRound(autoGrams * 0.5 * 100.0) / 100.0));
+            sellG = qMin(sellG, autoGrams);
+            Logger::info(QStringLiteral("AutoTrade defensive reduction: sell %1g out of %2g auto-position (manual holdings strictly protected)")
+                             .arg(sellG).arg(autoGrams));
         }
 
         executeSimulatedTrade(QStringLiteral("SELL"), sellG,
-                              tr("决策算法【%1】触发自动模拟卖出").arg(tag));
+                              tr("决策算法【%1】触发自动模拟卖出").arg(tag), true);
     }
 }

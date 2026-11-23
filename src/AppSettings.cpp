@@ -566,6 +566,28 @@ void AppSettings::setPositionCost(double c) {
     }
 }
 
+double AppSettings::autoPositionGrams() const {
+    return m_autoPositionGrams;
+}
+void AppSettings::setAutoPositionGrams(double g) {
+    g = qMax(0.0, g);
+    if (!qFuzzyCompare(m_autoPositionGrams, g)) {
+        m_autoPositionGrams = g;
+        emit settingsChanged();
+    }
+}
+
+double AppSettings::autoPositionCost() const {
+    return m_autoPositionCost;
+}
+void AppSettings::setAutoPositionCost(double c) {
+    c = qMax(0.0, c);
+    if (!qFuzzyCompare(m_autoPositionCost, c)) {
+        m_autoPositionCost = c;
+        emit settingsChanged();
+    }
+}
+
 
 bool AppSettings::autoSimulateTrading() const {
     return m_autoSimulateTrading;
@@ -756,6 +778,8 @@ void AppSettings::load() {
     m_percentileHigh = s.value("percentileHigh", 80).toInt();
     m_positionGrams = s.value("positionGrams", 0.0).toDouble();
     m_positionCost = s.value("positionCost", 0.0).toDouble();
+    m_autoPositionGrams = s.value("autoPositionGrams", 0.0).toDouble();
+    m_autoPositionCost = s.value("autoPositionCost", 0.0).toDouble();
     m_autoSimulateTrading = s.value("autoSimulateTrading", false).toBool();
     m_simulateTradeBatchGrams = s.value("simulateTradeBatchGrams", 10.0).toDouble();
     if (m_simulateTradeBatchGrams <= 0.0) m_simulateTradeBatchGrams = 10.0;
@@ -823,6 +847,8 @@ void AppSettings::save() {
     s.setValue("percentileHigh", m_percentileHigh);
     s.setValue("positionGrams", m_positionGrams);
     s.setValue("positionCost", m_positionCost);
+    s.setValue("autoPositionGrams", m_autoPositionGrams);
+    s.setValue("autoPositionCost", m_autoPositionCost);
     s.setValue("autoSimulateTrading", m_autoSimulateTrading);
     s.setValue("simulateTradeBatchGrams", m_simulateTradeBatchGrams);
     s.setValue("feeRate", m_feeRate);

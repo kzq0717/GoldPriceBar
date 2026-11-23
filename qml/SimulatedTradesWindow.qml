@@ -128,7 +128,11 @@ Window {
                     anchors.fill: parent
                     anchors.margins: 8
                     spacing: 2
-                    Text { text: "当前持仓"; color: "#8E8EA6"; font.pixelSize: 10 }
+                    Text {
+                        text: (bridge && bridge.autoPositionGrams > 0) ? ("当前总持仓 (自动 " + bridge.autoPositionGrams.toFixed(1) + "g)") : "当前总持仓"
+                        color: "#8E8EA6"
+                        font.pixelSize: 10
+                    }
                     Text {
                         text: (bridge ? bridge.positionGrams.toFixed(2) : "0.00") + " g"
                         color: "#FFFFFF"
@@ -279,7 +283,7 @@ Window {
                         }
 
                         Text {
-                            text: "🤖 决策算法联动自动买卖"
+                            text: "🤖 决策算法联动自动买卖 (仅自动单调仓，严格保护手动持仓)"
                             color: (bridge && bridge.autoSimulateTrading) ? "#52C41A" : (chkMouse.containsMouse ? "#FFFFFF" : "#C0C0D4")
                             font.pixelSize: 11
                             font.bold: bridge && bridge.autoSimulateTrading

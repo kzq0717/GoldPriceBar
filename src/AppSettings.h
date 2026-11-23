@@ -144,6 +144,12 @@ class AppSettings : public QObject {
     double positionCost() const;
     void setPositionCost(double c);
 
+    /** 自动策略专属持仓：仅限自动算法买入的克数与成本，严格与手动持仓隔离 */
+    double autoPositionGrams() const;
+    void setAutoPositionGrams(double g);
+    double autoPositionCost() const;
+    void setAutoPositionCost(double c);
+
     /** 浙商银行卖出手续费率（默认 0.4%，即 0.004） */
 
     /** 决策模拟交易：自动买入/卖出联动开关与单笔克数 */
@@ -232,6 +238,8 @@ class AppSettings : public QObject {
     int m_percentileHigh = 80;
     double m_positionGrams = 0.0;
     double m_positionCost = 0.0;
+    double m_autoPositionGrams = 0.0;
+    double m_autoPositionCost = 0.0;
     bool m_autoSimulateTrading = false;
     double m_simulateTradeBatchGrams = 10.0;
     double m_feeRate = 0.004;

@@ -86,6 +86,8 @@ class QmlBridge : public QObject {
     Q_PROPERTY(double totalRealizedPnl READ totalRealizedPnl NOTIFY simulatedTradesUpdated)
     Q_PROPERTY(double positionGrams READ positionGrams NOTIFY positionChanged)
     Q_PROPERTY(double positionCost READ positionCost NOTIFY positionChanged)
+    Q_PROPERTY(double autoPositionGrams READ autoPositionGrams NOTIFY autoPositionChanged)
+    Q_PROPERTY(double autoPositionCost READ autoPositionCost NOTIFY autoPositionChanged)
     Q_PROPERTY(QString positionSummaryText READ positionSummaryText NOTIFY positionChanged)
 
 public:
@@ -252,9 +254,11 @@ public slots:
     double totalRealizedPnl() const;
     double positionGrams() const;
     double positionCost() const;
+    double autoPositionGrams() const;
+    double autoPositionCost() const;
     QString positionSummaryText() const;
 
-    Q_INVOKABLE bool executeSimulatedTrade(const QString &action, double grams = 0.0, const QString &customNote = QString());
+    Q_INVOKABLE bool executeSimulatedTrade(const QString &action, double grams = 0.0, const QString &customNote = QString(), bool isAutoTrade = false);
     Q_INVOKABLE QVariantList getSimulatedTrades(int limit = 100) const;
     Q_INVOKABLE double getTotalRealizedPnl() const;
     Q_INVOKABLE void clearSimulatedTrades();
@@ -295,6 +299,7 @@ signals:
     void simulatedTradesUpdated();
     void simulatedTradeExecuted(const QString &action, double price, double grams, double pnl, const QString &decisionTag);
     void positionChanged();
+    void autoPositionChanged();
     void requestShowSimulatedTrades();
 
 
@@ -319,7 +324,7 @@ private:
     void evaluatePremium(double primaryPrice);
     void evaluateDecision(double price);
     void updatePnL(double price);
-    void checkAutoSimulateTrading(double price, int level, const QString &tag);
+    void checkAutoSimulateTrading(double price, int level, const QString &tag, int sampleCount = 0);
     void checkDcaReminder();
     void showDailyReport(bool force = false);
     void checkDailyReport(bool force = false);
@@ -418,6 +423,7 @@ private:
     QString m_decisionTimeWindowText;
     double m_predHigh = 0.0;
     double m_predLow = 0.0;
+    qint64 m_appStartTimeMs = 0;
 };
 
 #endif // QMLBRIDGE_H
