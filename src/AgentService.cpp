@@ -162,6 +162,13 @@ QString AgentService::learningNotesDir() const {
     return dir;
 }
 
+QString AgentService::publishCardsDir() const {
+    const QString base = AppSettings::instance().resolvedDatabaseDir();
+    const QString dir = QDir(base).filePath(QStringLiteral("publish_cards"));
+    QDir().mkpath(dir);
+    return dir;
+}
+
 bool AgentService::ensureDatabase() {
     const QString dataDir = AppSettings::instance().resolvedDatabaseDir();
     QDir().mkpath(dataDir);
@@ -242,6 +249,50 @@ bool AgentService::ensureDatabase() {
     );
     if (!q.exec(createProjectsIndex)) {
         Logger::error(QStringLiteral("Failed to create idx_discovered_agent_repo: %1").arg(q.lastError().text()));
+        return false;
+    }
+
+    // 多平台分发记录表（按条目 + 平台唯一去重，支持草稿/重试更新）
+    const QString createPublishRecordsTable = QStringLiteral(
+        "CREATE TABLE IF NOT EXISTS agent_publish_records ("
+        "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "  source_type TEXT NOT NULL,"
+        "  source_id TEXT NOT NULL,"
+        "  platform TEXT NOT NULL,"
+        "  publish_mode TEXT NOT NULL,"
+        "  generated_title TEXT,"
+        "  generated_desc TEXT,"
+        "  generated_body TEXT,"
+        "  external_id TEXT,"
+        "  status TEXT NOT NULL,"
+        "  error_msg TEXT,"
+        "  published_at TEXT NOT NULL"
+        ");"
+    );
+    if (!q.exec(createPublishRecordsTable)) {
+        Logger::error(QStringLiteral("Failed to create agent_publish_records table: %1").arg(q.lastError().text()));
+        return false;
+    }
+
+    const QString createPublishIdx = QStringLiteral(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_publish_unique "
+        "ON agent_publish_records(source_type, source_id, platform);"
+    );
+    if (!q.exec(createPublishIdx)) {
+        Logger::error(QStringLiteral("Failed to create idx_publish_unique: %1").arg(q.lastError().text()));
+        return false;
+    }
+
+    // 多平台发布配置表（本地保存在 SQLite 中，不提交到代码库）
+    const QString createPublishConfigTable = QStringLiteral(
+        "CREATE TABLE IF NOT EXISTS agent_publish_configs ("
+        "  platform TEXT PRIMARY KEY,"
+        "  config_json TEXT NOT NULL,"
+        "  updated_at TEXT NOT NULL"
+        ");"
+    );
+    if (!q.exec(createPublishConfigTable)) {
+        Logger::error(QStringLiteral("Failed to create agent_publish_configs table: %1").arg(q.lastError().text()));
         return false;
     }
 
@@ -1193,6 +1244,7 @@ QVariantList AgentService::getDiscoveredProjects(const QString &agentId, int lim
             m[QStringLiteral("topics")] = q.value(9).toString();
             m[QStringLiteral("repoCreatedAt")] = q.value(10).toString();
             m[QStringLiteral("discoveredAt")] = q.value(11).toString();
+            m[QStringLiteral("publishStatuses")] = getPublishStatusMap(QStringLiteral("github_project"), q.value(2).toString());
             list.append(m);
         }
     }
@@ -1258,10 +1310,164 @@ QVariantList AgentService::getExecutionLogs(const QString &agentId, int limit) c
             m[QStringLiteral("title")] = q.value(3).toString();
             m[QStringLiteral("detail")] = q.value(4).toString();
             m[QStringLiteral("status")] = q.value(5).toString();
+            m[QStringLiteral("publishStatuses")] = getPublishStatusMap(QStringLiteral("ai_log"), QString::number(q.value(0).toInt()));
             list.append(m);
         }
     }
     return list;
+}
+
+bool AgentService::savePublishRecord(const QVariantMap &record) {
+    {
+        QMutexLocker locker(&m_mutex);
+        QSqlDatabase db = QSqlDatabase::database(m_connectionName);
+        QSqlQuery q(db);
+        q.prepare(QStringLiteral(
+            "INSERT INTO agent_publish_records "
+            "(source_type, source_id, platform, publish_mode, generated_title, generated_desc, generated_body, external_id, status, error_msg, published_at) "
+            "VALUES (:st, :sid, :plat, :mode, :title, :desc, :body, :ext, :status, :err, :ts) "
+            "ON CONFLICT(source_type, source_id, platform) DO UPDATE SET "
+            "publish_mode=excluded.publish_mode, generated_title=excluded.generated_title, "
+            "generated_desc=excluded.generated_desc, generated_body=excluded.generated_body, "
+            "external_id=CASE WHEN excluded.external_id != '' THEN excluded.external_id ELSE agent_publish_records.external_id END, "
+            "status=excluded.status, error_msg=excluded.error_msg, published_at=excluded.published_at;"
+        ));
+        q.bindValue(QStringLiteral(":st"), record.value(QStringLiteral("sourceType")).toString());
+        q.bindValue(QStringLiteral(":sid"), record.value(QStringLiteral("sourceId")).toString());
+        q.bindValue(QStringLiteral(":plat"), record.value(QStringLiteral("platform")).toString().toLower());
+        q.bindValue(QStringLiteral(":mode"), record.value(QStringLiteral("publishMode"), QStringLiteral("draft")).toString());
+        q.bindValue(QStringLiteral(":title"), record.value(QStringLiteral("generatedTitle")).toString());
+        q.bindValue(QStringLiteral(":desc"), record.value(QStringLiteral("generatedDesc")).toString());
+        q.bindValue(QStringLiteral(":body"), record.value(QStringLiteral("generatedBody")).toString());
+        q.bindValue(QStringLiteral(":ext"), record.value(QStringLiteral("externalId")).toString());
+        q.bindValue(QStringLiteral(":status"), record.value(QStringLiteral("status")).toString());
+        q.bindValue(QStringLiteral(":err"), record.value(QStringLiteral("errorMsg")).toString());
+        const QString ts = record.value(QStringLiteral("publishedAt")).toString();
+        q.bindValue(QStringLiteral(":ts"), ts.isEmpty() ? QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")) : ts);
+
+        if (!q.exec()) {
+            Logger::error(QStringLiteral("Failed to save publish record: %1").arg(q.lastError().text()));
+            return false;
+        }
+    }
+    emit publishRecordsUpdated();
+    return true;
+}
+
+QVariantList AgentService::getPublishRecords(const QString &sourceType, const QString &sourceId, int limit) const {
+    QMutexLocker locker(&m_mutex);
+    QVariantList list;
+    QSqlDatabase db = QSqlDatabase::database(m_connectionName);
+    QSqlQuery q(db);
+    const int capped = qBound(1, limit, 500);
+    if (!sourceType.trimmed().isEmpty() && !sourceId.trimmed().isEmpty()) {
+        q.prepare(QStringLiteral(
+            "SELECT id, source_type, source_id, platform, publish_mode, generated_title, generated_desc, generated_body, external_id, status, error_msg, published_at "
+            "FROM agent_publish_records WHERE source_type = :st AND source_id = :sid ORDER BY id DESC LIMIT :lim;"
+        ));
+        q.bindValue(QStringLiteral(":st"), sourceType.trimmed());
+        q.bindValue(QStringLiteral(":sid"), sourceId.trimmed());
+    } else if (!sourceType.trimmed().isEmpty()) {
+        q.prepare(QStringLiteral(
+            "SELECT id, source_type, source_id, platform, publish_mode, generated_title, generated_desc, generated_body, external_id, status, error_msg, published_at "
+            "FROM agent_publish_records WHERE source_type = :st ORDER BY id DESC LIMIT :lim;"
+        ));
+        q.bindValue(QStringLiteral(":st"), sourceType.trimmed());
+    } else {
+        q.prepare(QStringLiteral(
+            "SELECT id, source_type, source_id, platform, publish_mode, generated_title, generated_desc, generated_body, external_id, status, error_msg, published_at "
+            "FROM agent_publish_records ORDER BY id DESC LIMIT :lim;"
+        ));
+    }
+    q.bindValue(QStringLiteral(":lim"), capped);
+
+    if (q.exec()) {
+        while (q.next()) {
+            QVariantMap m;
+            m[QStringLiteral("id")] = q.value(0).toInt();
+            m[QStringLiteral("sourceType")] = q.value(1).toString();
+            m[QStringLiteral("sourceId")] = q.value(2).toString();
+            m[QStringLiteral("platform")] = q.value(3).toString();
+            m[QStringLiteral("publishMode")] = q.value(4).toString();
+            m[QStringLiteral("generatedTitle")] = q.value(5).toString();
+            m[QStringLiteral("generatedDesc")] = q.value(6).toString();
+            m[QStringLiteral("generatedBody")] = q.value(7).toString();
+            m[QStringLiteral("externalId")] = q.value(8).toString();
+            m[QStringLiteral("status")] = q.value(9).toString();
+            m[QStringLiteral("errorMsg")] = q.value(10).toString();
+            m[QStringLiteral("publishedAt")] = q.value(11).toString();
+            list.append(m);
+        }
+    }
+    return list;
+}
+
+QVariantMap AgentService::getPublishStatusMap(const QString &sourceType, const QString &sourceId) const {
+    QVariantMap result;
+    const QVariantList recs = getPublishRecords(sourceType, sourceId, 20);
+    for (const QVariant &v : recs) {
+        const QVariantMap r = v.toMap();
+        const QString plat = r.value(QStringLiteral("platform")).toString();
+        if (!plat.isEmpty()) {
+            result[plat] = r;
+        }
+    }
+    return result;
+}
+
+bool AgentService::savePublishConfig(const QString &platform, const QVariantMap &config) {
+    QMutexLocker locker(&m_mutex);
+    const QString plat = platform.trimmed().toLower();
+    if (plat.isEmpty()) return false;
+
+    QSqlDatabase db = QSqlDatabase::database(m_connectionName);
+    QSqlQuery q(db);
+    q.prepare(QStringLiteral(
+        "INSERT INTO agent_publish_configs (platform, config_json, updated_at) "
+        "VALUES (:plat, :cfg, :ts) "
+        "ON CONFLICT(platform) DO UPDATE SET config_json=excluded.config_json, updated_at=excluded.updated_at;"
+    ));
+    q.bindValue(QStringLiteral(":plat"), plat);
+    q.bindValue(QStringLiteral(":cfg"), QString::fromUtf8(QJsonDocument(QJsonObject::fromVariantMap(config)).toJson(QJsonDocument::Compact)));
+    q.bindValue(QStringLiteral(":ts"), QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")));
+    if (!q.exec()) {
+        Logger::error(QStringLiteral("Failed to save publish config for %1: %2").arg(plat, q.lastError().text()));
+        return false;
+    }
+    return true;
+}
+
+QVariantMap AgentService::getPublishConfig(const QString &platform) const {
+    QMutexLocker locker(&m_mutex);
+    QVariantMap out;
+    QSqlDatabase db = QSqlDatabase::database(m_connectionName);
+    QSqlQuery q(db);
+    q.prepare(QStringLiteral("SELECT config_json FROM agent_publish_configs WHERE platform = :plat;"));
+    q.bindValue(QStringLiteral(":plat"), platform.trimmed().toLower());
+    if (q.exec() && q.next()) {
+        const QJsonDocument doc = QJsonDocument::fromJson(q.value(0).toString().toUtf8());
+        if (doc.isObject()) {
+            out = doc.object().toVariantMap();
+        }
+    }
+    return out;
+}
+
+QVariantMap AgentService::getAllPublishConfigs() const {
+    QMutexLocker locker(&m_mutex);
+    QVariantMap all;
+    QSqlDatabase db = QSqlDatabase::database(m_connectionName);
+    QSqlQuery q(db);
+    if (q.exec(QStringLiteral("SELECT platform, config_json FROM agent_publish_configs;"))) {
+        while (q.next()) {
+            const QString plat = q.value(0).toString();
+            const QJsonDocument doc = QJsonDocument::fromJson(q.value(1).toString().toUtf8());
+            if (doc.isObject()) {
+                all[plat] = doc.object().toVariantMap();
+            }
+        }
+    }
+    return all;
 }
 
 void AgentService::onTick() {

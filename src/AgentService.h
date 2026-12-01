@@ -40,6 +40,7 @@ public:
     void closeDatabase();
     QString databasePath() const { return m_dbPath; }
     QString learningNotesDir() const;
+    QString publishCardsDir() const;
 
     QVector<AgentTask> allTasks() const;
     QVariantList allTasksVariant() const;
@@ -75,6 +76,14 @@ public:
     bool clearDiscoveredProjects(const QString &agentId = QString());
     QVariantList getExecutionLogs(const QString &agentId = QString(), int limit = 60) const;
 
+    // 多平台发布记录与凭据配置存储
+    bool savePublishRecord(const QVariantMap &record);
+    QVariantList getPublishRecords(const QString &sourceType = QString(), const QString &sourceId = QString(), int limit = 100) const;
+    QVariantMap getPublishStatusMap(const QString &sourceType, const QString &sourceId) const;
+    bool savePublishConfig(const QString &platform, const QVariantMap &config);
+    QVariantMap getPublishConfig(const QString &platform) const;
+    QVariantMap getAllPublishConfigs() const;
+
     // 可单测的纯逻辑工具函数
     static QDateTime calculateNextRun(const QString &rule, const QDateTime &from = QDateTime::currentDateTime(), bool skipWeekends = false);
     static bool looksLikeGithubDiscoveryIntent(const QString &name, const QString &prompt);
@@ -91,6 +100,7 @@ signals:
     void tasksUpdated();
     void discoveredProjectsUpdated();
     void executionLogsUpdated();
+    void publishRecordsUpdated();
 
 private slots:
     void onTick();

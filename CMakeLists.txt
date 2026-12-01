@@ -52,6 +52,7 @@ set(PROJECT_SOURCES
     src/ForecastService.h src/ForecastService.cpp
     src/AgentService.h src/AgentService.cpp
     src/AgentAiService.h src/AgentAiService.cpp
+    src/PublishService.h src/PublishService.cpp
 )
 
 qt_add_executable(${PROJECT_NAME}
@@ -117,6 +118,26 @@ if(GOLDSDK_BUILD_TESTS)
         target_compile_options(goldbar_test_agent PRIVATE /utf-8 /FS)
     endif()
     add_test(NAME goldbar_test_agent COMMAND goldbar_test_agent)
+
+    add_executable(goldbar_test_publish
+        tests/test_publish_service.cpp
+        src/PublishService.h src/PublishService.cpp
+        src/AgentService.h src/AgentService.cpp
+        src/AgentAiService.h src/AgentAiService.cpp
+        src/AppSettings.h src/AppSettings.cpp
+        src/Logger.h src/Logger.cpp
+    )
+    target_include_directories(goldbar_test_publish PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(goldbar_test_publish PRIVATE
+        Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Sql
+    )
+    target_compile_features(goldbar_test_publish PRIVATE cxx_std_17)
+    if(MSVC)
+        target_compile_options(goldbar_test_publish PRIVATE /utf-8 /FS)
+    endif()
+    add_test(NAME goldbar_test_publish COMMAND goldbar_test_publish)
 endif()
 
 message(STATUS "Project: ${PROJECT_NAME} v${PROJECT_VERSION} (UI+GoldSdk)")

@@ -351,6 +351,31 @@ Window {
                                             }
                                         }
                                     }
+
+                                    Text {
+                                        text: "🚀 发布"
+                                        color: "#FFD700"
+                                        font.pixelSize: 9
+                                        font.bold: true
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: {
+                                                if (bridge) {
+                                                    bridge.openAgentPublishDialog({
+                                                        "sourceType": "github_project",
+                                                        "sourceId": modelData.repoFullName || "",
+                                                        "title": modelData.repoFullName || "",
+                                                        "url": modelData.htmlUrl || "",
+                                                        "language": modelData.language || "",
+                                                        "stars": modelData.stars || 0,
+                                                        "summary": modelData.aiSummary || modelData.description || "",
+                                                        "rawContent": modelData.description || ""
+                                                    })
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

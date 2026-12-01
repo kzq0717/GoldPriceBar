@@ -14,6 +14,7 @@
 #include "ForecastService.h"
 #include "AgentService.h"
 #include "AgentAiService.h"
+#include "PublishService.h"
 
 #include <QDesktopServices>
 #include <QClipboard>
@@ -118,6 +119,12 @@ QmlBridge::QmlBridge(PriceService *priceService, QObject *parent)
     connect(&AgentService::instance(), &AgentService::tasksUpdated, this, &QmlBridge::agentTasksUpdated);
     connect(&AgentService::instance(), &AgentService::discoveredProjectsUpdated, this, &QmlBridge::discoveredProjectsUpdated);
     connect(&AgentService::instance(), &AgentService::executionLogsUpdated, this, &QmlBridge::agentExecutionLogsUpdated);
+    connect(&AgentService::instance(), &AgentService::publishRecordsUpdated, this, &QmlBridge::publishRecordsUpdated);
+
+    // 多平台内容编排与一键发布服务信号中继
+    connect(&PublishService::instance(), &PublishService::draftsGenerated, this, &QmlBridge::publishDraftsGenerated);
+    connect(&PublishService::instance(), &PublishService::cardsGenerated, this, &QmlBridge::publishCardsGenerated);
+    connect(&PublishService::instance(), &PublishService::platformPublishFinished, this, &QmlBridge::publishPlatformFinished);
 
     // AI 知识问答与延伸服务信号中继（确保 QML 聊天窗口能实时接收问答进度与模型响应）
     connect(&AgentAiService::instance(), &AgentAiService::answerStarted, this, &QmlBridge::aiAnswerStarted);
@@ -2411,6 +2418,61 @@ bool QmlBridge::clearDiscoveredProjects(const QString &agentId) {
 
 QVariantList QmlBridge::getAgentExecutionLogs(const QString &agentId, int limit) const {
     return AgentService::instance().getExecutionLogs(agentId, limit);
+}
+
+void QmlBridge::generatePublishDrafts(const QString &requestId, const QVariantMap &item) {
+    PublishService::instance().generatePlatformDrafts(requestId, item);
+}
+
+QVariantMap QmlBridge::generatePublishCards(const QString &requestId, const QVariantMap &item, const QVariantMap &douyinDraft) {
+    QString coverPath;
+    QString dirPath;
+    const QStringList imgs = PublishService::instance().renderVisualCards(item, douyinDraft, coverPath, &dirPath);
+    emit publishCardsGenerated(requestId, imgs, coverPath, dirPath);
+    QVariantMap out;
+    out[QStringLiteral("images")] = imgs;
+    out[QStringLiteral("cover")] = coverPath;
+    out[QStringLiteral("dir")] = dirPath;
+    return out;
+}
+
+void QmlBridge::publishItemToPlatforms(const QString &requestId,
+                                       const QVariantMap &item,
+                                       const QVariantMap &draftsByPlatform,
+                                       const QStringList &platforms,
+                                       const QString &modeOverride)
+{
+    PublishService::instance().publishToPlatforms(requestId, item, draftsByPlatform, platforms, modeOverride);
+}
+
+QVariantList QmlBridge::getPublishRecords(const QString &sourceType, const QString &sourceId, int limit) const {
+    return AgentService::instance().getPublishRecords(sourceType, sourceId, limit);
+}
+
+QVariantMap QmlBridge::getPublishConfig(const QString &platform) const {
+    return AgentService::instance().getPublishConfig(platform);
+}
+
+QVariantMap QmlBridge::getAllPublishConfigs() const {
+    return AgentService::instance().getAllPublishConfigs();
+}
+
+bool QmlBridge::savePublishConfig(const QString &platform, const QVariantMap &config) {
+    return AgentService::instance().savePublishConfig(platform, config);
+}
+
+int QmlBridge::estimateXLength(const QString &text) const {
+    return PublishService::estimateXTextLength(text);
+}
+
+void QmlBridge::openPublishCardsDir() const {
+    const QString dir = AgentService::instance().publishCardsDir();
+    QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
+}
+
+void QmlBridge::openAgentPublishDialog(const QVariantMap &item) {
+    openAgentWindow();
+    emit requestOpenPublishDialog(item);
 }
 
 void QmlBridge::openAgentWindowWithNote(const QString &fileName) {

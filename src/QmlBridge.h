@@ -235,6 +235,21 @@ public slots:
     Q_INVOKABLE bool deleteDiscoveredProject(int projectId);
     Q_INVOKABLE bool clearDiscoveredProjects(const QString &agentId = QString());
     Q_INVOKABLE QVariantList getAgentExecutionLogs(const QString &agentId = QString(), int limit = 60) const;
+    // 多平台内容编排与一键分发接口
+    Q_INVOKABLE void generatePublishDrafts(const QString &requestId, const QVariantMap &item);
+    Q_INVOKABLE QVariantMap generatePublishCards(const QString &requestId, const QVariantMap &item, const QVariantMap &douyinDraft);
+    Q_INVOKABLE void publishItemToPlatforms(const QString &requestId,
+                                            const QVariantMap &item,
+                                            const QVariantMap &draftsByPlatform,
+                                            const QStringList &platforms,
+                                            const QString &modeOverride = QString());
+    Q_INVOKABLE QVariantList getPublishRecords(const QString &sourceType = QString(), const QString &sourceId = QString(), int limit = 100) const;
+    Q_INVOKABLE QVariantMap getPublishConfig(const QString &platform) const;
+    Q_INVOKABLE QVariantMap getAllPublishConfigs() const;
+    Q_INVOKABLE bool savePublishConfig(const QString &platform, const QVariantMap &config);
+    Q_INVOKABLE int estimateXLength(const QString &text) const;
+    Q_INVOKABLE void openPublishCardsDir() const;
+    Q_INVOKABLE void openAgentPublishDialog(const QVariantMap &item);
     // 内部笔记跳转与 AI 问答接口
     Q_INVOKABLE void openAgentWindowWithNote(const QString &fileName);
     Q_INVOKABLE void openAgentWindowWithTab(int tabIndex, const QString &agentId = QString());
@@ -295,6 +310,11 @@ signals:
     void discoveredProjectsUpdated();
     void agentExecutionLogsUpdated();
     void requestOpenAgentTab(int tabIndex, const QString &agentId);
+    void publishDraftsGenerated(const QString &requestId, bool ok, const QVariantMap &drafts, const QString &noteOrError);
+    void publishCardsGenerated(const QString &requestId, const QStringList &imagePaths, const QString &coverPath, const QString &dirPath);
+    void publishPlatformFinished(const QString &requestId, const QString &platform, bool ok, const QString &status, const QString &message, const QString &externalId);
+    void publishRecordsUpdated();
+    void requestOpenPublishDialog(const QVariantMap &item);
     void modelsLoaded(const QVariantList &models);
     void modelsLoadFailed(const QString &error);
     void aiConnectionTested(bool success, const QString &message, int latencyMs);

@@ -255,6 +255,20 @@ Window {
             }
         }
 
+        function onPublishRecordsUpdated() {
+            if (sidePanelOpen && sidePanelTab === 2) {
+                loadArchiveData()
+            }
+        }
+
+        function onRequestOpenPublishDialog(item) {
+            root.visible = true
+            root.show()
+            root.raise()
+            root.requestActivate()
+            publishModal.openForItem(item)
+        }
+
         function onRequestOpenAgentTab(tabIndex, agentId) {
             root.visible = true
             root.show()
@@ -3264,6 +3278,42 @@ Window {
 
                         }
 
+                        // 单日课程一键多平台发布按钮
+                        Button {
+                            text: "🚀 多平台发布"
+                            font.pixelSize: 11
+                            contentItem: Text {
+                                text: parent.text
+                                color: "#16161A"
+                                font.pixelSize: 11
+                                font.bold: true
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
+                            }
+                            background: Rectangle {
+                                radius: 4
+                                color: parent.hovered ? "#F5C842" : "#E5B842"
+                            }
+                            onClicked: {
+                                if (!root.previewTopic) return
+                                var md = bridge
+                                    ? (bridge.getCurriculumDayWechatMarkdownForAgent
+                                        ? bridge.getCurriculumDayWechatMarkdownForAgent(root.currentCurriculumAgentId, root.previewDay)
+                                        : bridge.getCurriculumDayWechatMarkdown(root.previewDay))
+                                    : ""
+                                publishModal.openForItem({
+                                    "sourceType": "curriculum_day",
+                                    "sourceId": (root.currentCurriculumAgentId || "cpp") + "_day_" + root.previewDay,
+                                    "title": "Day " + (root.previewDay < 10 ? "0" : "") + root.previewDay + " · " + (root.previewTopic.title || ""),
+                                    "url": "",
+                                    "language": (root.currentCurriculumAgentId.indexOf("rust") !== -1) ? "Rust" : "C++",
+                                    "stars": 0,
+                                    "summary": root.previewTopic.summary || "",
+                                    "rawContent": md
+                                })
+                            }
+                        }
+
 
 
                         Item { Layout.fillWidth: true }
@@ -3755,6 +3805,7 @@ Window {
 
                                     ColumnLayout {
                                         id: arcProjCol
+                                        property var pubStatuses: modelData.publishStatuses || ({})
                                         anchors.fill: parent
                                         anchors.margins: 9
                                         spacing: 5
@@ -3815,7 +3866,61 @@ Window {
                                                 font.pixelSize: 9
                                             }
 
+                                            // 平台分发状态角标
+                                            Row {
+                                                spacing: 4
+                                                Repeater {
+                                                    model: [
+                                                        { "k": "wechat", "lbl": "微" },
+                                                        { "k": "x", "lbl": "X" },
+                                                        { "k": "toutiao", "lbl": "头" },
+                                                        { "k": "douyin", "lbl": "抖" }
+                                                    ]
+                                                    delegate: Rectangle {
+                                                        property var st: arcProjCol.pubStatuses[modelData.k]
+                                                        visible: !!st && st.status !== "FAILED"
+                                                        height: 15
+                                                        radius: 3
+                                                        color: (st && st.status === "SUCCESS") ? "#153823" : "#222A3A"
+                                                        border.color: (st && st.status === "SUCCESS") ? "#2E7D46" : "#3F5478"
+                                                        border.width: 1
+                                                        implicitWidth: stBadgeTxt.implicitWidth + 6
+                                                        Text {
+                                                            id: stBadgeTxt
+                                                            anchors.centerIn: parent
+                                                            text: modelData.lbl + ((st && st.status === "SUCCESS") ? "✓" : ((st && st.status === "DRAFT") ? "草" : "备"))
+                                                            color: (st && st.status === "SUCCESS") ? "#6EE7B7" : "#93C5FD"
+                                                            font.pixelSize: 8
+                                                            font.bold: true
+                                                        }
+                                                    }
+                                                }
+                                            }
+
                                             Item { Layout.fillWidth: true }
+
+                                            Text {
+                                                text: "🚀 一键发布"
+                                                color: "#F5C842"
+                                                font.pixelSize: 10
+                                                font.bold: true
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: {
+                                                        publishModal.openForItem({
+                                                            "sourceType": "github_project",
+                                                            "sourceId": modelData.repoFullName || "",
+                                                            "title": modelData.repoFullName || "",
+                                                            "url": modelData.htmlUrl || "",
+                                                            "language": modelData.language || "",
+                                                            "stars": modelData.stars || 0,
+                                                            "summary": modelData.aiSummary || modelData.description || "",
+                                                            "rawContent": modelData.description || ""
+                                                        })
+                                                    }
+                                                }
+                                            }
 
                                             Text {
                                                 text: "🔗 GitHub"
@@ -3941,6 +4046,30 @@ Window {
                                                 text: modelData.executedAt || ""
                                                 color: "#6E7085"
                                                 font.pixelSize: 9
+                                            }
+
+                                            Text {
+                                                visible: modelData.status === "SUCCESS"
+                                                text: "🚀 发布"
+                                                color: "#F5C842"
+                                                font.pixelSize: 9
+                                                font.bold: true
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: {
+                                                        publishModal.openForItem({
+                                                            "sourceType": "ai_log",
+                                                            "sourceId": String(modelData.id || ""),
+                                                            "title": modelData.title || "",
+                                                            "url": "",
+                                                            "language": "",
+                                                            "stars": 0,
+                                                            "summary": (modelData.detail || "").slice(0, 180),
+                                                            "rawContent": modelData.detail || ""
+                                                        })
+                                                    }
+                                                }
                                             }
                                         }
 
@@ -4969,6 +5098,12 @@ Window {
 
         }
 
+    }
+
+    // 弹窗 3：多平台一键编排与发布 Modal
+    AgentPublishModal {
+        id: publishModal
+        anchors.fill: parent
     }
 
 }
