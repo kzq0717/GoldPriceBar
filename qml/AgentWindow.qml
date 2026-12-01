@@ -54,9 +54,13 @@ Window {
 
                 loadPreviewDay(previewDay)
 
-            } else {
+            } else if (sidePanelTab === 1) {
 
                 loadNotesList()
+
+            } else {
+
+                loadArchiveData()
 
             }
 
@@ -89,20 +93,30 @@ Window {
                 sidePanelOpen = true
                 if (sidePanelTab === 0) {
                     loadPreviewDay(previewDay)
-                } else {
+                } else if (sidePanelTab === 1) {
                     loadNotesList()
+                } else {
+                    loadArchiveData()
                 }
             }
         }
     }
 
-    property int sidePanelTab: 0 // 0: 课程大纲, 1: 学习笔记
+    property int sidePanelTab: 0 // 0: 课程大纲, 1: 学习笔记, 2: 开源雷达与执行档案
 
     property var noteFiles: []
 
     property string selectedNoteFile: ""
 
     property string noteContent: ""
+
+    property var discoveredProjects: []
+
+    property var executionLogs: []
+
+    property string archiveFilterAgentId: ""
+
+    property int archiveSubTab: 0 // 0: 开源项目库, 1: 执行日志
 
 
 
@@ -176,6 +190,13 @@ Window {
 
     }
 
+    function loadArchiveData() {
+        if (bridge) {
+            discoveredProjects = bridge.getDiscoveredProjects(archiveFilterAgentId, 200)
+            executionLogs = bridge.getAgentExecutionLogs(archiveFilterAgentId, 80)
+        }
+    }
+
 
 
     Component.onCompleted: {
@@ -214,8 +235,41 @@ Window {
 
                 loadNotesList()
 
+            } else if (sidePanelOpen && sidePanelTab === 2) {
+
+                loadArchiveData()
+
             }
 
+        }
+
+        function onDiscoveredProjectsUpdated() {
+            if (sidePanelOpen && sidePanelTab === 2) {
+                loadArchiveData()
+            }
+        }
+
+        function onAgentExecutionLogsUpdated() {
+            if (sidePanelOpen && sidePanelTab === 2) {
+                loadArchiveData()
+            }
+        }
+
+        function onRequestOpenAgentTab(tabIndex, agentId) {
+            root.visible = true
+            root.show()
+            root.raise()
+            root.requestActivate()
+            root.archiveFilterAgentId = agentId || ""
+            root.sidePanelTab = tabIndex
+            root.sidePanelOpen = true
+            if (tabIndex === 0) {
+                root.loadPreviewDay(root.previewDay)
+            } else if (tabIndex === 1) {
+                root.loadNotesList()
+            } else {
+                root.loadArchiveData()
+            }
         }
 
         function onRequestOpenNoteInAgentWindow(fileName) {
@@ -494,6 +548,64 @@ Window {
 
                         }
 
+                        // 开源雷达 & 执行档案按钮 (展开右侧面板 Tab 2)
+
+                        Button {
+
+                            text: (root.sidePanelOpen && root.sidePanelTab === 2) ? "🔥 收起档案" : "🔥 开源档案"
+
+                            font.pixelSize: 11
+
+                            contentItem: Text {
+
+                                text: parent.text
+
+                                color: (root.sidePanelOpen && root.sidePanelTab === 2) ? "#FFFFFF" : "#6EE7B7"
+
+                                font.pixelSize: 11
+
+                                font.bold: (root.sidePanelOpen && root.sidePanelTab === 2)
+
+                                horizontalAlignment: Text.AlignHCenter
+
+                                verticalAlignment: Text.AlignVCenter
+
+                            }
+
+                            background: Rectangle {
+
+                                radius: 4
+
+                                color: (root.sidePanelOpen && root.sidePanelTab === 2) ? "#19402E" : (parent.hovered ? "#173325" : "#11241B")
+
+                                border.color: (root.sidePanelOpen && root.sidePanelTab === 2) ? "#34D399" : "#28593F"
+
+                                border.width: 1
+
+                            }
+
+                            onClicked: {
+
+                                if (root.sidePanelOpen && root.sidePanelTab === 2) {
+
+                                    root.sidePanelOpen = false
+
+                                } else {
+
+                                    root.archiveFilterAgentId = ""
+
+                                    root.sidePanelTab = 2
+
+                                    root.sidePanelOpen = true
+
+                                    root.loadArchiveData()
+
+                                }
+
+                            }
+
+                        }
+
 
 
                         // AI 问答按钮
@@ -691,9 +803,9 @@ Window {
 
                                     radius: 3
 
-                                    color: (modelData.type === "curriculum") ? "#2B2414" : ((modelData.type === "command") ? "#17261B" : "#192233")
+                                    color: (modelData.type === "curriculum") ? "#2B2414" : ((modelData.type === "command") ? "#17261B" : ((modelData.type === "ai_agent" || modelData.type === "smart_task") ? "#132933" : "#192233"))
 
-                                    border.color: (modelData.type === "curriculum") ? "#80661A" : ((modelData.type === "command") ? "#296638" : "#2A4B80")
+                                    border.color: (modelData.type === "curriculum") ? "#80661A" : ((modelData.type === "command") ? "#296638" : ((modelData.type === "ai_agent" || modelData.type === "smart_task") ? "#1F6D85" : "#2A4B80"))
 
                                     border.width: 1
 
@@ -707,9 +819,17 @@ Window {
 
                                         anchors.centerIn: parent
 
-                                        text: (modelData.id === "cpp_daily_master") ? "📚 C++ 通关课程" : ((modelData.type === "curriculum") ? "📚 阶梯式课程" : ((modelData.type === "command") ? "💻 脚本监控" : "⏰ 智能任务"))
+                                        text: (modelData.id === "cpp_daily_master")
+                                            ? "📚 C++ 通关课程"
+                                            : ((modelData.type === "curriculum")
+                                                ? "📚 阶梯式课程"
+                                                : ((modelData.type === "command")
+                                                    ? "💻 脚本监控"
+                                                    : ((modelData.type === "ai_agent" || modelData.type === "smart_task")
+                                                        ? ((modelData.content && modelData.content.task_mode === "github_trending") ? "🔥 开源项目雷达" : "🤖 AI 智能 Agent")
+                                                        : "⏰ 纯定时提醒")))
 
-                                        color: (modelData.type === "curriculum") ? "#FFD700" : ((modelData.type === "command") ? "#6EE7B7" : "#93C5FD")
+                                        color: (modelData.type === "curriculum") ? "#FFD700" : ((modelData.type === "command") ? "#6EE7B7" : ((modelData.type === "ai_agent" || modelData.type === "smart_task") ? "#5CE1E6" : "#93C5FD"))
 
                                         font.pixelSize: 10
 
@@ -983,8 +1103,12 @@ Window {
                                     })()
                                     : ((modelData.type === "command")
                                         ? ("执行指令: " + (modelData.content && modelData.content.command ? modelData.content.command : ""))
-                                        : ("内容: " + (modelData.content && (modelData.content.message || modelData.content.prompt) ? (modelData.content.message || modelData.content.prompt) : (modelData.name || ""))))
-                                color: (modelData.type === "curriculum") ? "#FFD700" : "#8E8EA0"
+                                        : ((modelData.type === "ai_agent" || modelData.type === "smart_task") && modelData.content && modelData.content.task_mode === "github_trending"
+                                            ? ("检索范围: 近 " + (modelData.content.lookback_days || 7) + " 天"
+                                               + (modelData.content.keywords && modelData.content.keywords.length > 0 ? (" · 关键词: " + modelData.content.keywords) : " · 自动识别指令范围")
+                                               + " · 每次最多 " + (modelData.content.max_results || 5) + " 个 (已去重入库)")
+                                            : ("内容: " + (modelData.content && (modelData.content.message || modelData.content.prompt) ? (modelData.content.message || modelData.content.prompt) : (modelData.name || "")))))
+                                color: (modelData.type === "curriculum") ? "#FFD700" : ((modelData.type === "ai_agent" || modelData.type === "smart_task") ? "#93C5FD" : "#8E8EA0")
                                 font.pixelSize: 11
                                 font.bold: (modelData.type === "curriculum")
                                 elide: Text.ElideRight
@@ -1207,6 +1331,33 @@ Window {
                                                 break
                                             }
                                         }
+                                    }
+                                }
+
+                                // AI 智能 Agent：查看项目库与执行日志
+                                Button {
+                                    visible: modelData.type === "ai_agent" || modelData.type === "smart_task"
+                                    text: "🗃️ 档案 / 日志"
+                                    font.pixelSize: 11
+                                    contentItem: Text {
+                                        text: parent.text
+                                        color: "#6EE7B7"
+                                        font.pixelSize: 11
+                                        horizontalAlignment: Text.AlignHCenter
+                                        verticalAlignment: Text.AlignVCenter
+                                    }
+                                    background: Rectangle {
+                                        radius: 4
+                                        color: parent.hovered ? "#1B3B2B" : "#13281E"
+                                        border.color: "#2E6948"
+                                        border.width: 1
+                                    }
+                                    onClicked: {
+                                        root.archiveFilterAgentId = modelData.id
+                                        root.archiveSubTab = (modelData.content && modelData.content.task_mode === "github_trending") ? 0 : 1
+                                        root.sidePanelTab = 2
+                                        root.sidePanelOpen = true
+                                        root.loadArchiveData()
                                     }
                                 }
 
@@ -1507,6 +1658,38 @@ Window {
                         }
                     }
 
+                    // 图标 3b: 🔥 开源雷达 & 执行档案 (点击切换至 Tab 2)
+                    Rectangle {
+                        Layout.alignment: Qt.AlignHCenter
+                        width: 32
+                        height: 32
+                        radius: 6
+                        color: (root.sidePanelOpen && root.sidePanelTab === 2) ? "#19402E" : (iconArcMouse.containsMouse ? "#2A2D40" : "transparent")
+                        border.color: (root.sidePanelOpen && root.sidePanelTab === 2) ? "#34D399" : "transparent"
+                        border.width: 1
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: "🔥"
+                            font.pixelSize: 15
+                        }
+
+                        MouseArea {
+                            id: iconArcMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            ToolTip.visible: containsMouse
+                            ToolTip.text: "开源雷达与执行档案"
+                            onClicked: {
+                                root.archiveFilterAgentId = ""
+                                root.sidePanelTab = 2
+                                root.sidePanelOpen = true
+                                root.loadArchiveData()
+                            }
+                        }
+                    }
+
                     // 图标 4: ➕ 新增 Agent
                     Rectangle {
                         Layout.alignment: Qt.AlignHCenter
@@ -1802,6 +1985,70 @@ Window {
                                     root.sidePanelTab = 1
 
                                     root.loadNotesList()
+
+                                }
+
+                            }
+
+                        }
+
+
+
+                        // 选项卡 3：开源雷达 & 执行档案 Tab
+
+                        Rectangle {
+
+                            height: 30
+
+                            radius: 5
+
+                            color: (root.sidePanelTab === 2) ? "#143325" : (tabArcMouse.containsMouse ? "#262738" : "transparent")
+
+                            border.color: (root.sidePanelTab === 2) ? "#2E7D57" : "transparent"
+
+                            border.width: 1
+
+                            implicitWidth: tabArcText.implicitWidth + 18
+
+
+
+                            RowLayout {
+
+                                anchors.centerIn: parent
+
+                                spacing: 4
+
+                                Text {
+
+                                    id: tabArcText
+
+                                    text: "🔥 开源雷达 & 档案"
+
+                                    color: (root.sidePanelTab === 2) ? "#6EE7B7" : "#A2A4BA"
+
+                                    font.pixelSize: 11
+
+                                    font.bold: (root.sidePanelTab === 2)
+
+                                }
+
+                            }
+
+                            MouseArea {
+
+                                id: tabArcMouse
+
+                                anchors.fill: parent
+
+                                hoverEnabled: true
+
+                                cursorShape: Qt.PointingHandCursor
+
+                                onClicked: {
+
+                                    root.sidePanelTab = 2
+
+                                    root.loadArchiveData()
 
                                 }
 
@@ -3337,6 +3584,380 @@ Window {
 
                 }
 
+                // ====================================================
+                // 视图 C：开源雷达与执行档案 (Tab 2)
+                // ====================================================
+                ColumnLayout {
+                    visible: root.sidePanelTab === 2
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    spacing: 10
+                    Layout.margins: 14
+
+                    // 子切换与筛选栏
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Rectangle {
+                            height: 26
+                            radius: 4
+                            color: root.archiveSubTab === 0 ? "#183B2C" : "#222330"
+                            border.color: root.archiveSubTab === 0 ? "#34D399" : "#36384B"
+                            border.width: 1
+                            implicitWidth: subProjText.implicitWidth + 14
+                            Text {
+                                id: subProjText
+                                anchors.centerIn: parent
+                                text: "🔥 已入库项目 (" + root.discoveredProjects.length + ")"
+                                color: root.archiveSubTab === 0 ? "#6EE7B7" : "#A2A4BA"
+                                font.pixelSize: 11
+                                font.bold: root.archiveSubTab === 0
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.archiveSubTab = 0
+                            }
+                        }
+
+                        Rectangle {
+                            height: 26
+                            radius: 4
+                            color: root.archiveSubTab === 1 ? "#202A40" : "#222330"
+                            border.color: root.archiveSubTab === 1 ? "#4D7CFE" : "#36384B"
+                            border.width: 1
+                            implicitWidth: subLogText.implicitWidth + 14
+                            Text {
+                                id: subLogText
+                                anchors.centerIn: parent
+                                text: "📜 执行日志 (" + root.executionLogs.length + ")"
+                                color: root.archiveSubTab === 1 ? "#93C5FD" : "#A2A4BA"
+                                font.pixelSize: 11
+                                font.bold: root.archiveSubTab === 1
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.archiveSubTab = 1
+                            }
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        Text {
+                            visible: root.archiveFilterAgentId.length > 0
+                            text: "查看全部"
+                            color: "#8AB4F8"
+                            font.pixelSize: 10
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    root.archiveFilterAgentId = ""
+                                    root.loadArchiveData()
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 26
+                            height: 26
+                            radius: 4
+                            color: refArcMouse.containsMouse ? "#35374C" : "#242533"
+                            border.color: "#3F4259"
+                            border.width: 1
+                            Text { anchors.centerIn: parent; text: "🔄"; font.pixelSize: 11 }
+                            MouseArea {
+                                id: refArcMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.loadArchiveData()
+                            }
+                        }
+
+                        Rectangle {
+                            visible: root.archiveSubTab === 0 && root.discoveredProjects.length > 0
+                            height: 26
+                            radius: 4
+                            color: clrArcMouse.containsMouse ? "#4D2222" : "#2E1717"
+                            border.color: "#662626"
+                            border.width: 1
+                            implicitWidth: clrArcLbl.implicitWidth + 12
+                            Text {
+                                id: clrArcLbl
+                                anchors.centerIn: parent
+                                text: "清空去重库"
+                                color: "#FF8585"
+                                font.pixelSize: 10
+                            }
+                            MouseArea {
+                                id: clrArcMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    if (bridge) {
+                                        bridge.clearDiscoveredProjects(root.archiveFilterAgentId)
+                                        root.loadArchiveData()
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 子视图 0：已入库 GitHub 项目列表
+                    Item {
+                        visible: root.archiveSubTab === 0
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+
+                        ColumnLayout {
+                            anchors.centerIn: parent
+                            spacing: 8
+                            visible: root.discoveredProjects.length === 0
+
+                            Text { text: "🔥"; font.pixelSize: 34; Layout.alignment: Qt.AlignHCenter }
+                            Text {
+                                text: "暂无已入库的开源项目"
+                                color: "#FFFFFF"
+                                font.pixelSize: 13
+                                font.bold: true
+                                Layout.alignment: Qt.AlignHCenter
+                            }
+                            Text {
+                                text: "点击任务卡片的「▶ 立即测试执行」或等待定时触发后，\n新发现的项目将自动去重写入此处，相同项目不再重复提醒。"
+                                color: "#808298"
+                                font.pixelSize: 11
+                                horizontalAlignment: Text.AlignHCenter
+                                Layout.alignment: Qt.AlignHCenter
+                            }
+                        }
+
+                        ScrollView {
+                            anchors.fill: parent
+                            clip: true
+                            visible: root.discoveredProjects.length > 0
+
+                            ListView {
+                                width: parent.width
+                                model: root.discoveredProjects
+                                spacing: 10
+
+                                delegate: Rectangle {
+                                    width: ListView.view.width - 6
+                                    radius: 6
+                                    color: "#1B1E2B"
+                                    border.color: "#2D384F"
+                                    border.width: 1
+                                    implicitHeight: arcProjCol.implicitHeight + 18
+
+                                    ColumnLayout {
+                                        id: arcProjCol
+                                        anchors.fill: parent
+                                        anchors.margins: 9
+                                        spacing: 5
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 6
+
+                                            Text {
+                                                text: modelData.repoFullName || ""
+                                                color: "#8AB4F8"
+                                                font.pixelSize: 12
+                                                font.bold: true
+                                                elide: Text.ElideRight
+                                                Layout.fillWidth: true
+                                            }
+
+                                            Rectangle {
+                                                visible: (modelData.language || "").length > 0
+                                                height: 16
+                                                radius: 3
+                                                color: "#222A3A"
+                                                border.color: "#364563"
+                                                border.width: 1
+                                                implicitWidth: arcLangLbl.implicitWidth + 8
+                                                Text {
+                                                    id: arcLangLbl
+                                                    anchors.centerIn: parent
+                                                    text: modelData.language || ""
+                                                    color: "#A7F3D0"
+                                                    font.pixelSize: 9
+                                                }
+                                            }
+
+                                            Text {
+                                                text: "★ " + (modelData.stars || 0)
+                                                color: "#FFD700"
+                                                font.pixelSize: 10
+                                                font.bold: true
+                                            }
+                                        }
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: modelData.aiSummary || modelData.description || "暂无简介"
+                                            color: "#D8D9E6"
+                                            font.pixelSize: 11
+                                            wrapMode: Text.Wrap
+                                        }
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 8
+
+                                            Text {
+                                                text: modelData.discoveredAt || ""
+                                                color: "#6E7085"
+                                                font.pixelSize: 9
+                                            }
+
+                                            Item { Layout.fillWidth: true }
+
+                                            Text {
+                                                text: "🔗 GitHub"
+                                                color: "#93C5FD"
+                                                font.pixelSize: 10
+                                                font.bold: true
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: if (bridge && modelData.htmlUrl) bridge.openUrl(modelData.htmlUrl)
+                                                }
+                                            }
+
+                                            Text {
+                                                text: "📋 复制"
+                                                color: "#A7F3D0"
+                                                font.pixelSize: 10
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: if (bridge && modelData.htmlUrl) bridge.copyToClipboard(modelData.htmlUrl)
+                                                }
+                                            }
+
+                                            Text {
+                                                text: "🤖 深挖"
+                                                color: "#FFD700"
+                                                font.pixelSize: 10
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: {
+                                                        if (bridge) {
+                                                            var q = "请深入分析 GitHub 开源项目 " + modelData.repoFullName + " (" + modelData.htmlUrl + ")。\n已有简介/总结：" + (modelData.aiSummary || modelData.description || "") + "\n请分析它的可能技术架构、适合什么场景使用以及如何快速上手。"
+                                                            bridge.openAgentChatWindow(q, "【开源项目】" + modelData.repoFullName)
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            Text {
+                                                text: "✕"
+                                                color: "#FF7875"
+                                                font.pixelSize: 10
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: {
+                                                        if (bridge) {
+                                                            bridge.deleteDiscoveredProject(modelData.id)
+                                                            root.loadArchiveData()
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 子视图 1：执行历史日志
+                    Item {
+                        visible: root.archiveSubTab === 1
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+
+                        ScrollView {
+                            anchors.fill: parent
+                            clip: true
+
+                            ListView {
+                                width: parent.width
+                                model: root.executionLogs
+                                spacing: 8
+
+                                delegate: Rectangle {
+                                    width: ListView.view.width - 6
+                                    radius: 6
+                                    color: "#191A25"
+                                    border.color: "#2B2D3E"
+                                    border.width: 1
+                                    implicitHeight: logItemCol.implicitHeight + 14
+
+                                    ColumnLayout {
+                                        id: logItemCol
+                                        anchors.fill: parent
+                                        anchors.margins: 8
+                                        spacing: 4
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 6
+
+                                            Rectangle {
+                                                height: 16
+                                                radius: 3
+                                                color: (modelData.status === "SUCCESS") ? "#143020" : ((modelData.status === "FAILED") ? "#38181A" : "#282838")
+                                                border.color: (modelData.status === "SUCCESS") ? "#2E7D46" : ((modelData.status === "FAILED") ? "#803036" : "#454860")
+                                                border.width: 1
+                                                implicitWidth: stLbl.implicitWidth + 8
+                                                Text {
+                                                    id: stLbl
+                                                    anchors.centerIn: parent
+                                                    text: modelData.status || "INFO"
+                                                    color: (modelData.status === "SUCCESS") ? "#52C41A" : ((modelData.status === "FAILED") ? "#FF7875" : "#A2A4BA")
+                                                    font.pixelSize: 9
+                                                    font.bold: true
+                                                }
+                                            }
+
+                                            Text {
+                                                text: modelData.title || ""
+                                                color: "#FFFFFF"
+                                                font.pixelSize: 11
+                                                font.bold: true
+                                                elide: Text.ElideRight
+                                                Layout.fillWidth: true
+                                            }
+
+                                            Text {
+                                                text: modelData.executedAt || ""
+                                                color: "#6E7085"
+                                                font.pixelSize: 9
+                                            }
+                                        }
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: modelData.detail || ""
+                                            color: "#B8B9CC"
+                                            font.pixelSize: 10
+                                            wrapMode: Text.Wrap
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
             }
 
         }
@@ -3358,8 +3979,12 @@ Window {
         isEditing = false
         editingTaskData = null
         editTaskId = "agent_" + Date.now().toString(36)
-        inputName.text = "新自动化任务"
+        inputName.text = "新 AI 智能任务"
         typeCombo.currentIndex = 0
+        aiModeCombo.currentIndex = 0
+        inputKeywords.text = ""
+        inputLookbackDays.text = "7"
+        inputMaxResults.text = "5"
         inputSchedule.text = "10:00"
         chkWorkday.checked = true
         inputContent.text = ""
@@ -3373,8 +3998,18 @@ Window {
         inputName.text = data.name
         if (data.type === "curriculum") typeCombo.currentIndex = 1
         else if (data.type === "command") typeCombo.currentIndex = 2
+        else if (data.type === "reminder") typeCombo.currentIndex = 3
         else typeCombo.currentIndex = 0
-        
+
+        var tMode = (data.content && data.content.task_mode) ? data.content.task_mode : ""
+        if (tMode === "github_trending") aiModeCombo.currentIndex = 1
+        else if (tMode === "general_ai") aiModeCombo.currentIndex = 2
+        else aiModeCombo.currentIndex = 0
+
+        inputKeywords.text = (data.content && data.content.keywords) ? data.content.keywords : ""
+        inputLookbackDays.text = (data.content && data.content.lookback_days !== undefined) ? String(data.content.lookback_days) : "7"
+        inputMaxResults.text = (data.content && data.content.max_results !== undefined) ? String(data.content.max_results) : "5"
+
         var rule = data.scheduleRule || "10:00"
         chkWorkday.checked = (data.content && !!data.content.skip_weekends) || (rule.indexOf("workday@") !== -1)
         if (rule.indexOf("workday@") !== -1) {
@@ -3414,9 +4049,9 @@ Window {
 
         Rectangle {
 
-            width: 520
+            width: 560
 
-            height: 480
+            height: Math.min(root.height - 20, (typeCombo.currentIndex === 0 ? 560 : 460))
 
             anchors.centerIn: parent
 
@@ -3434,9 +4069,9 @@ Window {
 
                 anchors.fill: parent
 
-                anchors.margins: 20
+                anchors.margins: 18
 
-                spacing: 12
+                spacing: 10
 
 
 
@@ -3560,10 +4195,70 @@ Window {
 
                         Layout.fillWidth: true
 
-                        model: ["⏰ 智能任务 / 定时提醒 (支持 AI 深度解答)", "📚 阶梯式通关课程 (每日自动推进进度)", "💻 本地系统命令 / 脚本执行"]
+                        model: [
+                            "🤖 AI 智能 Agent (自动推理 / GitHub 联网检索)",
+                            "📚 阶梯式通关课程 (每日自动推进进度)",
+                            "💻 本地系统命令 / 脚本执行",
+                            "⏰ 纯定时提醒 (到点仅原样弹窗提示)"
+                        ]
 
                     }
 
+                }
+
+                // AI 智能模式选择 (仅 ai_agent 显示)
+                RowLayout {
+                    visible: typeCombo.currentIndex === 0
+                    Layout.fillWidth: true
+
+                    Text { text: "执行模式:"; color: "#C0C1D4"; font.pixelSize: 12; width: 70 }
+
+                    ComboBox {
+                        id: aiModeCombo
+                        Layout.fillWidth: true
+                        model: [
+                            "🔍 自动识别指令 (GitHub 开源雷达 / 通用 AI 任务)",
+                            "🔥 GitHub 热门开源项目雷达 (近一周高热 · 去重入库)",
+                            "🧠 通用 AI 提示词任务 (定时调用大模型输出)"
+                        ]
+                    }
+                }
+
+                // GitHub 开源检索参数 (ai_agent 且模式为自动或 GitHub 时可选显示)
+                RowLayout {
+                    visible: typeCombo.currentIndex === 0 && (aiModeCombo.currentIndex === 0 || aiModeCombo.currentIndex === 1)
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    Text { text: "检索词:"; color: "#C0C1D4"; font.pixelSize: 12; width: 70 }
+
+                    TextField {
+                        id: inputKeywords
+                        Layout.fillWidth: true
+                        color: "#FFFFFF"
+                        placeholderText: "可选，如 C++, Rust, AI (留空查全站热门)"
+                        background: Rectangle { radius: 4; color: "#14151E"; border.color: "#333547" }
+                    }
+
+                    Text { text: "天数:"; color: "#C0C1D4"; font.pixelSize: 11 }
+                    TextField {
+                        id: inputLookbackDays
+                        Layout.preferredWidth: 42
+                        color: "#FFFFFF"
+                        horizontalAlignment: Text.AlignHCenter
+                        text: "7"
+                        background: Rectangle { radius: 4; color: "#14151E"; border.color: "#333547" }
+                    }
+
+                    Text { text: "条数:"; color: "#C0C1D4"; font.pixelSize: 11 }
+                    TextField {
+                        id: inputMaxResults
+                        Layout.preferredWidth: 42
+                        color: "#FFFFFF"
+                        horizontalAlignment: Text.AlignHCenter
+                        text: "5"
+                        background: Rectangle { radius: 4; color: "#14151E"; border.color: "#333547" }
+                    }
                 }
 
 
@@ -3718,7 +4413,13 @@ Window {
 
                     Text {
 
-                        text: (typeCombo.currentIndex === 2) ? "执行指令 (Shell/CMD):" : ((typeCombo.currentIndex === 1) ? "课程计划 / 核心提示 (支持 AI 解读):" : "任务内容 / 提醒文本 (支持 AI 解读):")
+                        text: (typeCombo.currentIndex === 2)
+                            ? "执行指令 (Shell/CMD):"
+                            : ((typeCombo.currentIndex === 1)
+                                ? "课程计划 / 核心提示 (支持 AI 解读):"
+                                : ((typeCombo.currentIndex === 0)
+                                    ? "Agent 任务指令 / Prompt (将由后台自动执行):"
+                                    : "纯提醒文案 (到点仅原样弹窗提示):"))
 
                         color: "#C0C1D4"
 
@@ -3826,11 +4527,13 @@ Window {
 
                         onClicked: {
 
-                            var tType = "reminder"
+                            var tType = "ai_agent"
 
                             if (typeCombo.currentIndex === 1) tType = "curriculum"
 
                             else if (typeCombo.currentIndex === 2) tType = "command"
+
+                            else if (typeCombo.currentIndex === 3) tType = "reminder"
 
 
 
@@ -3861,6 +4564,10 @@ Window {
                                 "scheduleRule": sRule,
 
                                 "enabled": true,
+
+                                "lastRun": (root.isEditing && root.editingTaskData && root.editingTaskData.lastRun) ? root.editingTaskData.lastRun : "",
+
+                                "createdAt": (root.isEditing && root.editingTaskData && root.editingTaskData.createdAt) ? root.editingTaskData.createdAt : "",
 
                                 "content": {
 
@@ -3903,6 +4610,20 @@ Window {
                                 payload.content["command"] = contentText
 
                                 payload.content["message"] = contentText
+
+                            } else if (tType === "ai_agent") {
+
+                                var chosenMode = ""
+                                if (aiModeCombo.currentIndex === 1) chosenMode = "github_trending"
+                                else if (aiModeCombo.currentIndex === 2) chosenMode = "general_ai"
+                                payload.content["task_mode"] = chosenMode
+                                payload.content["keywords"] = inputKeywords.text.trim()
+                                var lDays = parseInt(inputLookbackDays.text.trim())
+                                var mRes = parseInt(inputMaxResults.text.trim())
+                                payload.content["lookback_days"] = (isNaN(lDays) || lDays < 1) ? 7 : lDays
+                                payload.content["max_results"] = (isNaN(mRes) || mRes < 1) ? 5 : mRes
+                                payload.content["message"] = contentText
+                                payload.content["prompt"] = contentText
 
                             } else {
 

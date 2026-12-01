@@ -4,13 +4,17 @@
 #include <QObject>
 #include <QString>
 #include <QPointer>
+#include <QUrl>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
+#include <functional>
 
 class AgentAiService : public QObject {
     Q_OBJECT
 
 public:
+    using CompletionCallback = std::function<void(bool ok, const QString &contentOrError, const QString &provider, const QString &model)>;
+
     static AgentAiService& instance();
 
     void askQuestion(const QString &question,
@@ -20,12 +24,29 @@ public:
                      const QString &apiKey = QString(),
                      const QString &customEndpoint = QString());
 
+    // Independent async completion for background Agent tasks (does not interrupt interactive chat)
+    void sendCompletion(const QString &systemPrompt,
+                        const QString &userPrompt,
+                        QObject *receiver,
+                        CompletionCallback callback,
+                        const QString &provider = QString(),
+                        const QString &model = QString(),
+                        const QString &apiKey = QString(),
+                        const QString &customEndpoint = QString(),
+                        int timeoutMs = 45000);
+
     void cancel();
     bool isBusy() const;
 
     QString defaultProvider() const;
     QString defaultApiKey() const;
     QString defaultModel() const;
+
+    static QString resolveModelForProvider(const QString &provider, const QString &requestedModel);
+    static QUrl resolveEndpointUrl(const QString &provider, const QString &model, const QString &apiKey, const QString &customEndpoint);
+    static QString selectSystemPromptForContext(const QString &contextTopic, const QString &question);
+    static bool parseGeminiResponseText(const QByteArray &data, QString &outText, QString &outError);
+    static bool parseOpenAiResponseText(const QString &provider, const QByteArray &data, QString &outText, QString &outError);
 
 signals:
     void answerStarted(const QString &question);
@@ -36,8 +57,14 @@ private:
     explicit AgentAiService(QObject *parent = nullptr);
     ~AgentAiService() override;
 
-    void processGeminiResponse(const QString &question, const QString &model, const QByteArray &data);
-    void processOpenAiResponse(const QString &question, const QString &provider, const QString &model, const QByteArray &data);
+    QNetworkReply* dispatchCompletionRequest(const QString &systemPrompt,
+                                             const QString &userContent,
+                                             const QString &prov,
+                                             const QString &mdl,
+                                             const QString &key,
+                                             const QString &customEndpoint,
+                                             int timeoutMs,
+                                             CompletionCallback callback);
 
     QNetworkAccessManager *m_nam = nullptr;
     QPointer<QNetworkReply> m_currentReply;

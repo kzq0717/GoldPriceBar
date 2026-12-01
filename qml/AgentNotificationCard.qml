@@ -25,6 +25,8 @@ Window {
     property string pitfall: ""
     property string notePath: ""
     property var keyPoints: []
+    property var projects: []
+    property string taskMode: ""
     property bool isCompleted: false
 
     onVisibleChanged: {
@@ -59,6 +61,8 @@ Window {
             root.pitfall = data.pitfall || ""
             root.notePath = data.notePath || ""
             root.keyPoints = data.keyPoints || []
+            root.projects = data.projects || []
+            root.taskMode = data.taskMode || ""
             root.isCompleted = !!data.isCompleted
 
             root.visible = true
@@ -113,7 +117,7 @@ Window {
                     spacing: 8
 
                     Text {
-                        text: (root.agentType === "curriculum") ? "📚" : ((root.agentType === "command") ? "💻" : "⏰")
+                        text: (root.agentType === "curriculum") ? "📚" : ((root.agentType === "command") ? "💻" : ((root.agentType === "ai_agent") ? "🤖" : "⏰"))
                         font.pixelSize: 18
                         Layout.alignment: Qt.AlignVCenter
                     }
@@ -220,8 +224,9 @@ Window {
                     width: parent.width
                     spacing: 8
 
-                    // 核心概述
+                    // 核心概述 (非结构化项目列表或无项目数据时显示)
                     Rectangle {
+                        visible: root.projects.length === 0
                         Layout.fillWidth: true
                         radius: 6
                         color: "#202130"
@@ -237,6 +242,117 @@ Window {
                             color: "#D8D9E6"
                             font.pixelSize: 11
                             wrapMode: Text.Wrap
+                        }
+                    }
+
+                    // 结构化 GitHub 开源项目雷达卡片列表
+                    Repeater {
+                        model: root.projects
+                        delegate: Rectangle {
+                            Layout.fillWidth: true
+                            radius: 6
+                            color: "#1B2030"
+                            border.color: "#2F3E5C"
+                            border.width: 1
+                            implicitHeight: projCol.implicitHeight + 14
+
+                            ColumnLayout {
+                                id: projCol
+                                anchors.fill: parent
+                                anchors.margins: 7
+                                spacing: 4
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 6
+
+                                    Text {
+                                        text: modelData.repoFullName || ""
+                                        color: "#8AB4F8"
+                                        font.pixelSize: 11
+                                        font.bold: true
+                                        elide: Text.ElideRight
+                                        Layout.fillWidth: true
+                                    }
+
+                                    Rectangle {
+                                        visible: (modelData.language || "").length > 0
+                                        height: 16
+                                        radius: 3
+                                        color: "#252B3D"
+                                        border.color: "#3C4866"
+                                        border.width: 1
+                                        implicitWidth: langLbl.implicitWidth + 8
+                                        Text {
+                                            id: langLbl
+                                            anchors.centerIn: parent
+                                            text: modelData.language || ""
+                                            color: "#A7F3D0"
+                                            font.pixelSize: 9
+                                        }
+                                    }
+
+                                    Text {
+                                        text: "★ " + (modelData.stars || 0)
+                                        color: "#FFD700"
+                                        font.pixelSize: 10
+                                        font.bold: true
+                                    }
+                                }
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: modelData.aiSummary || modelData.description || ""
+                                    color: "#D8D9E6"
+                                    font.pixelSize: 10
+                                    wrapMode: Text.Wrap
+                                }
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+
+                                    Text {
+                                        text: modelData.htmlUrl || ""
+                                        color: "#6FA8DC"
+                                        font.pixelSize: 9
+                                        elide: Text.ElideMiddle
+                                        Layout.fillWidth: true
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: if (bridge && modelData.htmlUrl) bridge.openUrl(modelData.htmlUrl)
+                                        }
+                                    }
+
+                                    Text {
+                                        text: "🔗 打开"
+                                        color: "#93C5FD"
+                                        font.pixelSize: 9
+                                        font.bold: true
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: if (bridge && modelData.htmlUrl) bridge.openUrl(modelData.htmlUrl)
+                                        }
+                                    }
+
+                                    Text {
+                                        text: "📋 复制"
+                                        color: "#A7F3D0"
+                                        font.pixelSize: 9
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: {
+                                                if (bridge && modelData.htmlUrl) {
+                                                    bridge.copyToClipboard(modelData.htmlUrl)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -447,6 +563,30 @@ Window {
                             bridge.advanceCurriculumDay(root.agentId)
                             root.visible = false
                         }
+                    }
+                }
+
+                // 查看入库项目档案 (针对 AI 开源雷达)
+                Button {
+                    visible: root.agentType === "ai_agent"
+                    text: "🗃️ 项目库"
+                    font.pixelSize: 11
+                    contentItem: Text {
+                        text: parent.text
+                        color: "#A7F3D0"
+                        font.pixelSize: 11
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                    background: Rectangle {
+                        radius: 4
+                        color: parent.hovered ? "#1B3B2B" : "#13281E"
+                        border.color: "#2E6948"
+                        border.width: 1
+                    }
+                    onClicked: {
+                        root.visible = false
+                        if (bridge) bridge.openAgentWindowWithTab(2, root.agentId)
                     }
                 }
 

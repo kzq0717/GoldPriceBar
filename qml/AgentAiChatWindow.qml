@@ -917,7 +917,7 @@ Window {
                     TextArea {
                         id: inputPrompt
                         color: "#FFFFFF"
-                        placeholderText: "在此向大模型输入您关于 C++ 核心知识体系的问题或追问... (按 Enter 发送，Shift+Enter 换行)"
+                        placeholderText: "在此输入技术问题、开源项目分析或学习追问... (按 Enter 发送，Shift+Enter 换行)"
                         font.pixelSize: 11
                         wrapMode: Text.Wrap
                         background: Rectangle {

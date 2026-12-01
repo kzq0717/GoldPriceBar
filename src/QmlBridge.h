@@ -230,8 +230,14 @@ public slots:
     Q_INVOKABLE void openLearningNotesDir();
     Q_INVOKABLE QStringList getNoteFiles() const;
     Q_INVOKABLE QString getNoteContent(const QString &fileName) const;
+    // 开源项目雷达持久化档案 & 执行日志接口
+    Q_INVOKABLE QVariantList getDiscoveredProjects(const QString &agentId = QString(), int limit = 100) const;
+    Q_INVOKABLE bool deleteDiscoveredProject(int projectId);
+    Q_INVOKABLE bool clearDiscoveredProjects(const QString &agentId = QString());
+    Q_INVOKABLE QVariantList getAgentExecutionLogs(const QString &agentId = QString(), int limit = 60) const;
     // 内部笔记跳转与 AI 问答接口
     Q_INVOKABLE void openAgentWindowWithNote(const QString &fileName);
+    Q_INVOKABLE void openAgentWindowWithTab(int tabIndex, const QString &agentId = QString());
     Q_INVOKABLE void openAgentChatWindow(const QString &initialPrompt = QString(), const QString &contextTopic = QString());
     Q_INVOKABLE void closeAgentChatWindow();
     Q_INVOKABLE void askAiQuestion(const QString &question,
@@ -286,6 +292,9 @@ signals:
     void requestCloseSimulatedTrades();
     void agentNotificationTriggered(const QVariantMap &notificationData);
     void agentTasksUpdated();
+    void discoveredProjectsUpdated();
+    void agentExecutionLogsUpdated();
+    void requestOpenAgentTab(int tabIndex, const QString &agentId);
     void modelsLoaded(const QVariantList &models);
     void modelsLoadFailed(const QString &error);
     void aiConnectionTested(bool success, const QString &message, int latencyMs);

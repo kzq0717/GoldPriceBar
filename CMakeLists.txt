@@ -97,5 +97,27 @@ if(CMAKE_EXPORT_COMPILE_COMMANDS)
     )
 endif()
 
+if(GOLDSDK_BUILD_TESTS)
+    enable_testing()
+    add_executable(goldbar_test_agent
+        tests/test_agent_service.cpp
+        src/AgentService.h src/AgentService.cpp
+        src/AgentAiService.h src/AgentAiService.cpp
+        src/AppSettings.h src/AppSettings.cpp
+        src/Logger.h src/Logger.cpp
+    )
+    target_include_directories(goldbar_test_agent PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(goldbar_test_agent PRIVATE
+        Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Sql
+    )
+    target_compile_features(goldbar_test_agent PRIVATE cxx_std_17)
+    if(MSVC)
+        target_compile_options(goldbar_test_agent PRIVATE /utf-8 /FS)
+    endif()
+    add_test(NAME goldbar_test_agent COMMAND goldbar_test_agent)
+endif()
+
 message(STATUS "Project: ${PROJECT_NAME} v${PROJECT_VERSION} (UI+GoldSdk)")
 message(STATUS "Qt6 version: ${Qt6_VERSION}")

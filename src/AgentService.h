@@ -6,15 +6,20 @@
 #include <QVariantMap>
 #include <QVariantList>
 #include <QDateTime>
+#include <QDate>
 #include <QVector>
+#include <QList>
+#include <QMap>
+#include <QSet>
 #include <QTimer>
 #include <QRecursiveMutex>
+#include <QNetworkAccessManager>
 
 struct AgentTask {
     QString id;
     QString name;
-    QString type;           // "curriculum", "reminder", "command", "gold_monitor"
-    QString scheduleRule;   // "10:00", "daily@10:00", "interval:60" (分钟)
+    QString type;           // "ai_agent", "curriculum", "reminder", "command"
+    QString scheduleRule;   // "10:00", "daily@10:00", "workday@10:00", "interval:60"
     bool enabled = true;
     QVariantMap content;
     QDateTime lastRun;
@@ -32,6 +37,7 @@ public:
     static AgentService& instance();
 
     bool init();
+    void closeDatabase();
     QString databasePath() const { return m_dbPath; }
     QString learningNotesDir() const;
 
@@ -60,9 +66,31 @@ public:
     QStringList getNoteFiles() const;
     QString getNoteContent(const QString &fileName) const;
 
+    // 开源项目雷达数据库 & 执行日志查询接口
+    bool hasDiscoveredProject(const QString &agentId, const QString &repoFullName) const;
+    QList<QVariantMap> filterUnnotifiedProjects(const QString &agentId, const QList<QVariantMap> &candidates, int maxResults) const;
+    bool saveDiscoveredProjects(const QString &agentId, const QList<QVariantMap> &projects);
+    QVariantList getDiscoveredProjects(const QString &agentId = QString(), int limit = 100) const;
+    bool deleteDiscoveredProject(int projectId);
+    bool clearDiscoveredProjects(const QString &agentId = QString());
+    QVariantList getExecutionLogs(const QString &agentId = QString(), int limit = 60) const;
+
+    // 可单测的纯逻辑工具函数
+    static QDateTime calculateNextRun(const QString &rule, const QDateTime &from = QDateTime::currentDateTime(), bool skipWeekends = false);
+    static bool looksLikeGithubDiscoveryIntent(const QString &name, const QString &prompt);
+    static QString extractKeywordsFromPrompt(const QString &name, const QString &prompt);
+    static QString buildGithubSearchQuery(const QString &keywords, int lookbackDays, bool fallbackPushedMode, const QDate &today = QDate::currentDate());
+    static QList<QVariantMap> parseGithubSearchResponse(const QByteArray &jsonData);
+    static QMap<QString, QString> parseAiProjectSummariesJson(const QString &llmText);
+    static QString formatFallbackProjectSummary(const QVariantMap &repo);
+    static QString formatGithubNotificationSummary(const QList<QVariantMap> &projects, bool aiSummarized);
+    static void setGithubSearchEndpointForTest(const QString &url);
+
 signals:
     void agentTriggered(const QVariantMap &notification);
     void tasksUpdated();
+    void discoveredProjectsUpdated();
+    void executionLogsUpdated();
 
 private slots:
     void onTick();
@@ -73,15 +101,28 @@ private:
 
     bool ensureDatabase();
     void seedDefaultAgents();
+    void migrateLegacySmartTasks();
     void loadCurriculum();
-    QDateTime calculateNextRun(const QString &rule, const QDateTime &from = QDateTime::currentDateTime(), bool skipWeekends = false);
     void executeTask(AgentTask &task, bool forced);
+    void executeCommandTask(const AgentTask &task);
+    void executeGeneralAiTask(const AgentTask &task, bool forced);
+    void executeGithubDiscoveryTask(const AgentTask &task, bool forced);
+    void fetchGithubCandidates(const AgentTask &task,
+                               const QString &keywords,
+                               int lookbackDays,
+                               int maxResults,
+                               bool fallbackPushedMode,
+                               const QList<QVariantMap> &accumulated,
+                               bool forced);
+    void summarizeAndPersistProjects(const AgentTask &task, const QList<QVariantMap> &selected);
     void logExecution(const QString &agentId, const QString &title, const QString &detail, const QString &status);
 
     QString m_connectionName;
     QString m_dbPath;
     bool m_dbReady = false;
     QTimer *m_tickTimer = nullptr;
+    QNetworkAccessManager *m_nam = nullptr;
+    QSet<QString> m_runningAgents;
     QMap<QString, QVariantList> m_curriculums;
     QVariantList m_curriculumTopics;
     mutable QRecursiveMutex m_mutex;

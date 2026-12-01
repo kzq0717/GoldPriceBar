@@ -116,6 +116,8 @@ QmlBridge::QmlBridge(PriceService *priceService, QObject *parent)
         }
     });
     connect(&AgentService::instance(), &AgentService::tasksUpdated, this, &QmlBridge::agentTasksUpdated);
+    connect(&AgentService::instance(), &AgentService::discoveredProjectsUpdated, this, &QmlBridge::discoveredProjectsUpdated);
+    connect(&AgentService::instance(), &AgentService::executionLogsUpdated, this, &QmlBridge::agentExecutionLogsUpdated);
 
     // AI 知识问答与延伸服务信号中继（确保 QML 聊天窗口能实时接收问答进度与模型响应）
     connect(&AgentAiService::instance(), &AgentAiService::answerStarted, this, &QmlBridge::aiAnswerStarted);
@@ -2395,10 +2397,30 @@ QString QmlBridge::getNoteContent(const QString &fileName) const {
     return AgentService::instance().getNoteContent(fileName);
 }
 
+QVariantList QmlBridge::getDiscoveredProjects(const QString &agentId, int limit) const {
+    return AgentService::instance().getDiscoveredProjects(agentId, limit);
+}
+
+bool QmlBridge::deleteDiscoveredProject(int projectId) {
+    return AgentService::instance().deleteDiscoveredProject(projectId);
+}
+
+bool QmlBridge::clearDiscoveredProjects(const QString &agentId) {
+    return AgentService::instance().clearDiscoveredProjects(agentId);
+}
+
+QVariantList QmlBridge::getAgentExecutionLogs(const QString &agentId, int limit) const {
+    return AgentService::instance().getExecutionLogs(agentId, limit);
+}
 
 void QmlBridge::openAgentWindowWithNote(const QString &fileName) {
     openAgentWindow();
     emit requestOpenNoteInAgentWindow(fileName);
+}
+
+void QmlBridge::openAgentWindowWithTab(int tabIndex, const QString &agentId) {
+    openAgentWindow();
+    emit requestOpenAgentTab(tabIndex, agentId);
 }
 
 void QmlBridge::openAgentChatWindow(const QString &initialPrompt, const QString &contextTopic) {
