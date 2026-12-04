@@ -712,8 +712,11 @@ void PriceBarWindow::onSecondaryFinished(QNetworkReply *reply) {
     if (m_lastPrice > 0.0) {
         evaluatePremium(m_lastPrice);
         evaluateLeadLag(m_lastPrice);
+        const QString primarySrc = AppSettings::instance().dataSource();
+        const QString actualSec = (primarySrc == QStringLiteral("gj") || primarySrc == QStringLiteral("xau"))
+                                      ? QStringLiteral("zs") : QStringLiteral("gj");
         ExtremeDatabase::instance().insertSecondaryQuote(QDateTime::currentDateTime(),
-            AppSettings::instance().dataSource(), m_lastPrice, QStringLiteral("gj"), price);
+            primarySrc, m_lastPrice, actualSec, price);
     }
 }
 
@@ -1178,10 +1181,11 @@ void PriceBarWindow::evaluateStrategyAlerts(double price) {
     }
     goldsdk::PatternConfig pcfg;
     const QString src = AppSettings::instance().dataSource();
-    pcfg.feeRate = (src == QStringLiteral("gj") || src == QStringLiteral("xau")) ? 0.0 : AppSettings::instance().feeRate();
+    pcfg.isDomesticGold = goldsdk::isDomesticGoldSource(src.toStdString());
+    pcfg.feeRate = pcfg.isDomesticGold ? AppSettings::instance().feeRate() : 0.0;
     pcfg.atr = ExtremeDatabase::instance().computeAtr(10, src);
     const auto lastFc = ForecastService::instance().lastForecast();
-    if (lastFc.valid) {
+    if (lastFc.valid && (lastFc.source.isEmpty() || lastFc.source == src)) {
         pcfg.highAlreadyInProb = lastFc.highAlreadyInProb;
         pcfg.lowAlreadyInProb = lastFc.lowAlreadyInProb;
         pcfg.predHigh = lastFc.predHigh;

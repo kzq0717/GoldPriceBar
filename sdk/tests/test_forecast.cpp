@@ -279,7 +279,10 @@ int main() {
                 ctx.prevClose = histBars.back().close;
                 ctx.dailyBars = histBars;
                 ctx.multiDayTrend = ForecastEngine::multiDayTrendFromBars(histBars);
-                ctx.conformalScale = ForecastEngine::computeConformalScale(recPredH, recPredL, recActH, recActL, 0.80);
+                const auto asymConf = ForecastEngine::computeAsymmetricConformalScale(recPredH, recPredL, recActH, recActL, 0.80);
+                ctx.conformalScale = asymConf.symmetricScale;
+                ctx.conformalHighScale = asymConf.highScale;
+                ctx.conformalLowScale = asymConf.lowScale;
                 // naive 10-day ATR
                 double sumTr = 0.0;
                 for (size_t j = histBars.size() - 10; j < histBars.size(); ++j) {
@@ -327,6 +330,98 @@ int main() {
 
         CHECK(modelPicp >= 0.68);
         CHECK(modelMeanWinkler < naiveMeanWinkler);
+    }
+
+    // 9. Domestic Gold > 1000 CNY/g (No Price-Threshold Misclassification)
+    {
+        CHECK(isDomesticGoldSource("zs"));
+        CHECK(isDomesticGoldSource("ms"));
+        CHECK(isDomesticGoldSource("icbc"));
+        CHECK(!isDomesticGoldSource("gj"));
+        CHECK(!isDomesticGoldSource("xau"));
+        CHECK(!isDomesticGoldSource("XAUUSD"));
+
+        std::vector<IntradayPoint> domPts;
+        int64_t t0 = 1760000000000LL;
+        for (int i = 0; i < 30; ++i) {
+            domPts.push_back({t0 + static_cast<int64_t>(i) * 60000LL, 1050.0 + std::sin(i * 0.4) * 0.45});
+        }
+        const auto volDom = ForecastEngine::estimateVolatility({}, domPts, 0.0, true);
+        const auto volLon = ForecastEngine::estimateVolatility({}, domPts, 0.0, false);
+        CHECK(volDom.valid && volLon.valid);
+        // Same price (~1050), domestic (870 min) intraday vol must be strictly smaller than London (1380 min)
+        CHECK(volDom.intradayRv < volLon.intradayRv);
+        // Must NOT jump to old 25.0 London ATR fallback
+        CHECK(volDom.effectiveAtr < 20.0);
+
+        ForecastContext ctx;
+        ctx.source = "zs";
+        ctx.isDomesticGold = true;
+        ctx.actHigh = 1051.5;
+        ctx.actLow = 1048.8;
+        ctx.dayFraction = 0.50;
+        const auto fr = ForecastEngine::dayRangeWithContext(domPts, ctx);
+        CHECK(fr.valid);
+        CHECK(fr.predHigh >= ctx.actHigh);
+        CHECK(fr.predLow <= ctx.actLow);
+        CHECK((fr.predHigh - fr.predLow) < 30.0);
+    }
+
+    // 10. Close-Only Seeded Daily Bars Fallback (O=H=L=C)
+    {
+        std::vector<DailyBar> closeOnly;
+        double px = 1010.0;
+        for (int i = 0; i < 30; ++i) {
+            px += (i % 2 == 0) ? 4.5 : -3.2;
+            DailyBar b;
+            b.open = px;
+            b.high = px;
+            b.low = px;
+            b.close = px;
+            closeOnly.push_back(b);
+        }
+        const auto vol = ForecastEngine::estimateVolatility(closeOnly, {}, 0.0, true);
+        CHECK(vol.valid);
+        CHECK(vol.effectiveAtr > 2.0);
+        CHECK(vol.ewmaVolRange > 2.0);
+        CHECK(std::isfinite(vol.effectiveAtr));
+    }
+
+    // 11. Exact Bachelier-Levy Drifted Brownian Max Quantile & Overflow Safety
+    {
+        const double sigma = 5.0;
+        const double qZero = ForecastEngine::driftedBrownianMaxQuantile(0.0, sigma, 0.90);
+        // For mu=0: P(sup W_s <= y) = 2*Phi(y/sigma) - 1 = 0.90 => Phi(y/sigma) = 0.95 => y/sigma ~= 1.64485
+        CHECK(std::abs(qZero - 1.6448536 * sigma) < 0.02);
+
+        const double qPos = ForecastEngine::driftedBrownianMaxQuantile(3.0, sigma, 0.90);
+        const double qNeg = ForecastEngine::driftedBrownianMaxQuantile(-3.0, sigma, 0.90);
+        CHECK(qPos > qZero);
+        CHECK(qNeg < qZero);
+        CHECK(qNeg > 0.0);
+
+        // Extreme drift overflow safety (no NaN / Inf)
+        const double qHugePos = ForecastEngine::driftedBrownianMaxQuantile(50.0 * sigma, sigma, 0.90);
+        const double qHugeNeg = ForecastEngine::driftedBrownianMaxQuantile(-50.0 * sigma, sigma, 0.90);
+        CHECK(std::isfinite(qHugePos) && qHugePos > 45.0 * sigma);
+        CHECK(std::isfinite(qHugeNeg) && qHugeNeg >= 0.0 && qHugeNeg < sigma);
+    }
+
+    // 12. Asymmetric Conformal Calibration Directional Adaptation
+    {
+        // Upward breakout misses: actual highs exceed pred highs, lows stay well inside
+        std::vector<double> ph(15, 1020.0), pl(15, 1000.0);
+        std::vector<double> ah(15, 1028.0), al(15, 1007.0);
+        const auto upBias = ForecastEngine::computeAsymmetricConformalScale(ph, pl, ah, al, 0.80);
+        CHECK(upBias.sampleCount == 15);
+        CHECK(upBias.highScale > upBias.lowScale);
+        CHECK(upBias.highScale > 1.05);
+
+        // Downward selloff misses: actual lows breach pred lows, highs stay well inside
+        std::vector<double> ah2(15, 1012.0), al2(15, 991.0);
+        const auto dnBias = ForecastEngine::computeAsymmetricConformalScale(ph, pl, ah2, al2, 0.80);
+        CHECK(dnBias.lowScale > dnBias.highScale);
+        CHECK(dnBias.lowScale > 1.05);
     }
 
     std::cout << "All " << g_passed << " assertions passed!" << std::endl;

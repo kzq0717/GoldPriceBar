@@ -483,17 +483,16 @@ bool ExtremeDatabase::backfillIntradaySamplesFromChart(
     const QString src = source.isEmpty() ? QStringLiteral("zs") : source;
     const QString fallbackDateStr = tradeDate.toString(Qt::ISODate);
 
-    // 按分钟归并（同分钟保留最新有效价格），再一次性事务写入，避免逐条写盘卡顿
+    // 按分钟归并（严格校验时间戳日期与 tradeDate 一致，避免盘前/节假日用上一交易日覆盖今日分时）
     QMap<QString, QPair<QDateTime, double>> bucketMap;
     for (const auto& pt : points) {
         if (pt.first <= 0 || pt.second <= 0.0)
             continue;
         const QDateTime rawDt = QDateTime::fromSecsSinceEpoch(pt.first);
-        if (!rawDt.isValid())
+        if (!rawDt.isValid() || rawDt.date() != tradeDate)
             continue;
-        const QDateTime alignedDt(tradeDate, rawDt.time());
-        const QString minuteKey = alignedDt.toString(QStringLiteral("HH:mm"));
-        bucketMap.insert(minuteKey, {alignedDt, pt.second});
+        const QString minuteKey = rawDt.toString(QStringLiteral("HH:mm"));
+        bucketMap.insert(minuteKey, {rawDt, pt.second});
     }
     if (bucketMap.isEmpty())
         return false;
@@ -733,8 +732,8 @@ std::vector<double> ExtremeDatabase::loadHistoricalBucketVarWeights(int lookback
         if (day == prevDay && prevPx > 0.0 && prevMins >= 0) {
             const int dt = mins - prevMins;
             if (dt > 0 && dt <= 15) {
-                const double r = (px - prevPx) / prevPx;
-                // 按采样时间间隔归一为每分钟方差贡献
+                // 对单步异常毛刺做 ±4% 缩尾处理，防止脏点拉偏整条方差曲线
+                const double r = std::clamp((px - prevPx) / prevPx, -0.04, 0.04);
                 const double r2 = (r * r) / static_cast<double>(dt);
                 varSum[static_cast<size_t>(bucket)] += r2;
                 bucketSamples[static_cast<size_t>(bucket)] += 1;
@@ -748,7 +747,8 @@ std::vector<double> ExtremeDatabase::loadHistoricalBucketVarWeights(int lookback
     std::vector<double> meanVar(48, 0.0);
     double total = 0.0;
     for (int i = 0; i < 48; ++i) {
-        if (bucketSamples[static_cast<size_t>(i)] > 0) {
+        // 至少 3 个有效分钟差样本才计入，避免孤立噪声点主导桶权重
+        if (bucketSamples[static_cast<size_t>(i)] >= 3) {
             meanVar[static_cast<size_t>(i)] = varSum[static_cast<size_t>(i)] / static_cast<double>(bucketSamples[static_cast<size_t>(i)]);
             total += meanVar[static_cast<size_t>(i)];
         }
@@ -766,69 +766,114 @@ double ExtremeDatabase::computeCrossMarketLeadSignal(const QString& primarySourc
     if (!m_open)
         return 0.0;
     const QString src = primarySource.isEmpty() ? QStringLiteral("zs") : primarySource;
+    const bool isPrimaryLondon = (src == QStringLiteral("gj") || src == QStringLiteral("xau"));
+    const QString expectedSec = isPrimaryLondon ? QStringLiteral("zs") : QStringLiteral("gj");
+
+    // 仅取当日最近 60 条且匹配对照品种的样本，避免跨日汇率跳空与混源污染
+    const QString todayStart = QDate::currentDate().toString(Qt::ISODate) + QStringLiteral("T00:00:00");
     QSqlDatabase db = QSqlDatabase::database(m_connectionName);
     QSqlQuery q(db);
-    // 取近 60 条主/对照比值序列，检测当前内外盘相对强弱偏离
     q.prepare(QStringLiteral(
-        "SELECT ratio, secondary_source FROM secondary_quotes "
-        "WHERE primary_source=? AND ratio > 0 "
+        "SELECT primary_price, secondary_price FROM secondary_quotes "
+        "WHERE primary_source=? AND secondary_source=? AND ts>=? "
+        "AND primary_price > 0 AND secondary_price > 0 "
         "ORDER BY id DESC LIMIT 60"));
     q.addBindValue(src);
+    q.addBindValue(expectedSec);
+    q.addBindValue(todayStart);
     if (!q.exec())
         return 0.0;
 
-    std::vector<double> ratios;
-    QString secSrc;
+    // 转为旧 → 新顺序，计算与汇率水平无关的短窗对数收益差（log-return spread）
+    std::vector<std::pair<double, double>> quotes;
     while (q.next()) {
-        const double r = q.value(0).toDouble();
-        if (r > 0.0) {
-            ratios.push_back(r);
-            if (secSrc.isEmpty()) secSrc = q.value(1).toString();
-        }
+        const double p1 = q.value(0).toDouble();
+        const double p2 = q.value(1).toDouble();
+        if (p1 > 0.0 && p2 > 0.0)
+            quotes.push_back({p1, p2});
     }
-    if (ratios.size() < 12)
+    if (quotes.size() < 12)
+        return 0.0;
+    std::reverse(quotes.begin(), quotes.end());
+
+    // 滚动 5 步（约 2.5~5 分钟）相对收益领先差：对 USD/CNY 慢变汇率水平天然免疫
+    const size_t lag = std::min<size_t>(5, quotes.size() / 3);
+    std::vector<double> spreads;
+    spreads.reserve(quotes.size() - lag);
+    for (size_t i = lag; i < quotes.size(); ++i) {
+        const double rPrimary = std::log(quotes[i].first / quotes[i - lag].first);
+        const double rSecondary = std::log(quotes[i].second / quotes[i - lag].second);
+        // 国内为主源时：外盘涨幅 - 内盘涨幅 > 0 => 国内存在向上补涨领先信号
+        // 伦敦金为主源时：内盘涨幅 - 外盘涨幅（方向保持一致语义）
+        const double leadDiff = isPrimaryLondon ? (rPrimary - rSecondary) : (rSecondary - rPrimary);
+        spreads.push_back(leadDiff);
+    }
+    if (spreads.size() < 8)
         return 0.0;
 
-    const double latest = ratios.front();
+    const double latest = spreads.back();
+    const size_t histN = spreads.size() - 1;
     double sum = 0.0;
-    for (size_t i = 1; i < ratios.size(); ++i) sum += ratios[i];
-    const double mean = sum / static_cast<double>(ratios.size() - 1);
+    for (size_t i = 0; i < histN; ++i) sum += spreads[i];
+    const double mean = sum / static_cast<double>(histN);
     double var = 0.0;
-    for (size_t i = 1; i < ratios.size(); ++i) {
-        const double d = ratios[i] - mean;
+    for (size_t i = 0; i < histN; ++i) {
+        const double d = spreads[i] - mean;
         var += d * d;
     }
-    const double sd = std::sqrt(var / static_cast<double>(std::max<size_t>(1, ratios.size() - 2)));
-    if (sd <= 1e-8)
-        return 0.0;
-
+    // 施加 0.0004 (4bp) 最小标准差底线，防止窄幅横盘时微小报价抖动触发 ±3 极端假信号
+    const double sd = std::max(0.0004, std::sqrt(var / static_cast<double>(std::max<size_t>(1, histN - 1))));
     const double z = (latest - mean) / sd;
-    // 当主源为国内积存金(zs/ms)且对照源为国际伦敦金(gj/xau)时：ratio = 国内/外盘。
-    // 若外盘率先拉升导致 ratio 低于均值 (z < 0)，说明国内盘存在向上补涨领先信号 (>0)。
-    const bool isDomesticVsLondon = (src != QStringLiteral("gj") && src != QStringLiteral("xau"))
-                                    && (secSrc == QStringLiteral("gj") || secSrc == QStringLiteral("xau"));
-    const double lead = isDomesticVsLondon ? -z : z;
-    return std::clamp(lead, -3.0, 3.0);
+    return std::clamp(z, -3.0, 3.0);
+}
+
+goldsdk::ConformalScaleResult ExtremeDatabase::computeAsymmetricConformalScale(const QString& source, int maxDays) const
+{
+    goldsdk::ConformalScaleResult defRes;
+    if (!m_open || maxDays <= 0)
+        return defRes;
+
+    const QString src = source.isEmpty() ? QStringLiteral("zs") : source;
+    QSqlDatabase db = QSqlDatabase::database(m_connectionName);
+    QSqlQuery q(db);
+    // 按交易日聚合（1 交易日 = 1 独立样本），彻底避免盘中高频日志使单日垄断最近 30 条校准窗口
+    q.prepare(QStringLiteral(
+        "SELECT substr(made_at, 1, 10) AS d, "
+        "       AVG(pred_high), AVG(pred_low), MAX(actual_high), MIN(actual_low) "
+        "FROM forecast_logs "
+        "WHERE settled=1 AND source=? "
+        "  AND pred_high > pred_low AND pred_low > 0 "
+        "  AND actual_high IS NOT NULL AND actual_low IS NOT NULL "
+        "  AND actual_high >= actual_low AND actual_low > 0 "
+        "GROUP BY d "
+        "ORDER BY d DESC LIMIT ?"));
+    q.addBindValue(src);
+    q.addBindValue(maxDays);
+    if (!q.exec())
+        return defRes;
+
+    std::vector<double> ph, pl, ah, al;
+    while (q.next()) {
+        const double pH = q.value(1).toDouble();
+        const double pL = q.value(2).toDouble();
+        const double aH = q.value(3).toDouble();
+        const double aL = q.value(4).toDouble();
+        if (pH > pL && aH >= aL && pL > 0.0 && aL > 0.0) {
+            ph.push_back(pH);
+            pl.push_back(pL);
+            ah.push_back(aH);
+            al.push_back(aL);
+        }
+    }
+    if (ph.size() < 5)
+        return defRes;
+
+    return goldsdk::ForecastEngine::computeAsymmetricConformalScale(ph, pl, ah, al, 0.80);
 }
 
 double ExtremeDatabase::computeAdaptiveConformalScale(const QString& source, int limit) const
 {
-    const auto rows = loadSettledForecasts(limit, source);
-    if (rows.size() < 5)
-        return 1.0;
-
-    std::vector<double> ph, pl, ah, al;
-    ph.reserve(static_cast<size_t>(rows.size()));
-    pl.reserve(static_cast<size_t>(rows.size()));
-    ah.reserve(static_cast<size_t>(rows.size()));
-    al.reserve(static_cast<size_t>(rows.size()));
-    for (const auto& r : rows) {
-        ph.push_back(r.predHigh);
-        pl.push_back(r.predLow);
-        ah.push_back(r.actualHigh);
-        al.push_back(r.actualLow);
-    }
-    return goldsdk::ForecastEngine::computeConformalScale(ph, pl, ah, al, 0.80);
+    return computeAsymmetricConformalScale(source, limit).symmetricScale;
 }
 
 double ExtremeDatabase::previousClose(const QString& source) const
@@ -1123,23 +1168,105 @@ QVector<ForecastLogEntry> ExtremeDatabase::loadSettledForecasts(int limit,
 int ExtremeDatabase::settleForecasts(const QString& source, double actualHigh, double actualLow,
                                      const QDateTime& now)
 {
-    if (!m_open || actualHigh <= 0.0 || actualLow <= 0.0)
+    if (!m_open)
         return 0;
+
+    const QString src = source.isEmpty() ? QStringLiteral("zs") : source;
+    const QDateTime effNow = now.isValid() ? now : QDateTime::currentDateTime();
+    const QString todayStr = effNow.date().toString(Qt::ISODate);
+    const QString nowStr = effNow.toString(Qt::ISODate);
     QSqlDatabase db = QSqlDatabase::database(m_connectionName);
-    QSqlQuery q(db);
-    q.prepare(QStringLiteral(
-        "UPDATE forecast_logs SET actual_high=?, actual_low=?, settled=1, settled_at=? "
-        "WHERE settled=0 AND source=? AND mature_at<=?"));
-    q.addBindValue(actualHigh);
-    q.addBindValue(actualLow);
-    q.addBindValue(now.toString(Qt::ISODate));
-    q.addBindValue(source);
-    q.addBindValue(now.toString(Qt::ISODate));
-    if (!q.exec()) {
-        qWarning() << "settleForecasts:" << q.lastError().text();
-        return 0;
+    int totalSettled = 0;
+
+    // 1) 历史未结算预测（made_at 早于今日）：严格使用对应 trade_date 当日的真实日线/极值记录结算，
+    //    绝不允许用“次日早盘价格”去错位结算“昨天的预测”！
+    {
+        QSqlQuery pastDatesQ(db);
+        pastDatesQ.prepare(QStringLiteral(
+            "SELECT DISTINCT substr(made_at, 1, 10) FROM forecast_logs "
+            "WHERE settled=0 AND source=? AND substr(made_at, 1, 10) < ? AND mature_at<=?"));
+        pastDatesQ.addBindValue(src);
+        pastDatesQ.addBindValue(todayStr);
+        pastDatesQ.addBindValue(nowStr);
+        if (pastDatesQ.exec()) {
+            QStringList pastDates;
+            while (pastDatesQ.next()) {
+                const QString d = pastDatesQ.value(0).toString();
+                if (!d.isEmpty()) pastDates.append(d);
+            }
+            for (const QString& d : pastDates) {
+                double histH = 0.0, histL = 0.0;
+                QSqlQuery barQ(db);
+                barQ.prepare(QStringLiteral(
+                    "SELECT high_price, low_price FROM daily_bars "
+                    "WHERE trade_date=? AND source=? AND high_price>0 AND low_price>0"));
+                barQ.addBindValue(d);
+                barQ.addBindValue(src);
+                if (barQ.exec() && barQ.next()) {
+                    histH = barQ.value(0).toDouble();
+                    histL = barQ.value(1).toDouble();
+                }
+                if (histH <= 0.0 || histL <= 0.0) {
+                    QSqlQuery extQ(db);
+                    extQ.prepare(QStringLiteral(
+                        "SELECT high_price, low_price FROM daily_extremes "
+                        "WHERE trade_date=? AND source=? AND high_price>0 AND low_price>0"));
+                    extQ.addBindValue(d);
+                    extQ.addBindValue(src);
+                    if (extQ.exec() && extQ.next()) {
+                        histH = extQ.value(0).toDouble();
+                        histL = extQ.value(1).toDouble();
+                    }
+                }
+                if (histH > 0.0 && histL > 0.0 && histH >= histL) {
+                    QSqlQuery uPast(db);
+                    uPast.prepare(QStringLiteral(
+                        "UPDATE forecast_logs SET actual_high=?, actual_low=?, settled=1, settled_at=? "
+                        "WHERE settled=0 AND source=? AND substr(made_at, 1, 10)=? AND mature_at<=?"));
+                    uPast.addBindValue(histH);
+                    uPast.addBindValue(histL);
+                    uPast.addBindValue(nowStr);
+                    uPast.addBindValue(src);
+                    uPast.addBindValue(d);
+                    uPast.addBindValue(nowStr);
+                    if (uPast.exec()) {
+                        totalSettled += uPast.numRowsAffected();
+                    }
+                } else {
+                    // 缺失该历史日真实高低点：标记 settled=-1（过期作废），防止永久滞留或污染共形校准
+                    QSqlQuery uExp(db);
+                    uExp.prepare(QStringLiteral(
+                        "UPDATE forecast_logs SET settled=-1, settled_at=? "
+                        "WHERE settled=0 AND source=? AND substr(made_at, 1, 10)=? AND mature_at<=?"));
+                    uExp.addBindValue(nowStr);
+                    uExp.addBindValue(src);
+                    uExp.addBindValue(d);
+                    uExp.addBindValue(nowStr);
+                    uExp.exec();
+                }
+            }
+        }
     }
-    return q.numRowsAffected();
+
+    // 2) 当日已到期预测：仅限 substr(made_at, 1, 10) == todayStr，使用今日实际高低点结算
+    if (actualHigh > 0.0 && actualLow > 0.0 && actualHigh >= actualLow) {
+        QSqlQuery q(db);
+        q.prepare(QStringLiteral(
+            "UPDATE forecast_logs SET actual_high=?, actual_low=?, settled=1, settled_at=? "
+            "WHERE settled=0 AND source=? AND substr(made_at, 1, 10)=? AND mature_at<=?"));
+        q.addBindValue(actualHigh);
+        q.addBindValue(actualLow);
+        q.addBindValue(nowStr);
+        q.addBindValue(src);
+        q.addBindValue(todayStr);
+        q.addBindValue(nowStr);
+        if (!q.exec()) {
+            qWarning() << "settleForecasts:" << q.lastError().text();
+        } else {
+            totalSettled += q.numRowsAffected();
+        }
+    }
+    return totalSettled;
 }
 
 bool ExtremeDatabase::insertAlertEvent(const QDateTime& ts, const QString& source,

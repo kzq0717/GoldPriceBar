@@ -65,19 +65,75 @@ inline std::string fmtPrice(double v)
     return std::string(buf);
 }
 
-std::vector<double> priorPeakWeights()
+constexpr double kInvSqrt2 = 0.70710678118654752440;
+constexpr double kInvSqrtPi = 0.56418958354775628695;
+
+double normalCdf(double x)
 {
-    std::vector<double> w(48, 0.5);
-    // 48个半小时桶（按北京时间 CST 分布）：
-    for (int i = 0; i < 5; ++i) w[static_cast<size_t>(i)] = 1.0;   // 00:00 - 02:30 美盘后半程
-    for (int i = 5; i < 18; ++i) w[static_cast<size_t>(i)] = 0.35; // 02:30 - 09:00 隔夜清淡与休市
-    for (int i = 18; i < 21; ++i) w[static_cast<size_t>(i)] = 1.8; // 09:00 - 10:30 国内早盘定价脉冲
-    for (int i = 21; i < 28; ++i) w[static_cast<size_t>(i)] = 0.55;// 10:30 - 14:00 亚盘午间收敛
-    for (int i = 28; i < 31; ++i) w[static_cast<size_t>(i)] = 0.9; // 14:00 - 15:30 亚尾/欧盘初动
-    for (int i = 31; i < 39; ++i) w[static_cast<size_t>(i)] = 1.2; // 15:30 - 19:30 欧盘主交易段
-    for (int i = 39; i < 41; ++i) w[static_cast<size_t>(i)] = 1.4; // 19:30 - 20:30 国内夜盘开盘
-    for (int i = 41; i < 46; ++i) w[static_cast<size_t>(i)] = 2.2; // 20:30 - 23:00 美盘核心博弈
-    for (int i = 46; i < 48; ++i) w[static_cast<size_t>(i)] = 1.3; // 23:00 - 24:00 美盘主浪延续
+    return 0.5 * std::erfc(-x * kInvSqrt2);
+}
+
+// 溢出安全的 scaled complementary error function: erfcx(x) = exp(x^2) * erfc(x), x >= 0
+double erfcxSafe(double x)
+{
+    if (x < 18.0)
+        return std::exp(x * x) * std::erfc(x);
+    // 渐近展开 (x >= 18 时误差 < 1e-12)
+    const double invX2 = 1.0 / (x * x);
+    return (kInvSqrtPi / x) * (1.0 - 0.5 * invX2 + 0.75 * invX2 * invX2);
+}
+
+// 漂移布朗运动运行极大值精确 CDF: P(max_{0<=s<=tau} (mu*s + sigma*W_s) <= m)
+double driftedBrownianMaxCdf(double m, double muRem, double sigmaRem)
+{
+    if (m <= 0.0)
+        return 0.0;
+    if (sigmaRem <= 1e-12)
+        return (m >= std::max(0.0, muRem)) ? 1.0 : 0.0;
+
+    const double z1 = (m - muRem) / sigmaRem;
+    const double phi1 = normalCdf(z1);
+
+    // 恒等式：exp(2*mu*m/sigma^2) * Phi((-m - mu)/sigma)
+    //       = 0.5 * exp(-z1^2 / 2) * erfcx((m + mu) / (sqrt(2)*sigma))
+    const double u = (m + muRem) * kInvSqrt2 / sigmaRem;
+    double secondTerm = 0.0;
+    if (u >= 0.0) {
+        const double expHalfZ1 = std::exp(-0.5 * z1 * z1);
+        secondTerm = 0.5 * expHalfZ1 * erfcxSafe(u);
+    } else {
+        const double alpha = (2.0 * muRem * m) / (sigmaRem * sigmaRem);
+        const double z2 = (-m - muRem) / sigmaRem;
+        secondTerm = std::exp(alpha) * normalCdf(z2);
+    }
+    return std::clamp(phi1 - secondTerm, 0.0, 1.0);
+}
+
+std::vector<double> priorPeakWeights(bool isDomestic)
+{
+    std::vector<double> w(48, 0.0);
+    if (isDomestic) {
+        for (int i = 0; i < 5; ++i)   w[static_cast<size_t>(i)] = 0.45; // 00:00 - 02:30 夜市延续
+        for (int i = 5; i < 18; ++i)  w[static_cast<size_t>(i)] = 0.0;  // 02:30 - 09:00 国内休市
+        for (int i = 18; i < 21; ++i) w[static_cast<size_t>(i)] = 2.0;  // 09:00 - 10:30 国内早盘定价脉冲
+        for (int i = 21; i < 28; ++i) w[static_cast<size_t>(i)] = 0.55; // 10:30 - 14:00 亚盘午间收敛
+        for (int i = 28; i < 31; ++i) w[static_cast<size_t>(i)] = 0.95; // 14:00 - 15:30 亚尾/欧盘初动
+        for (int i = 31; i < 39; ++i) w[static_cast<size_t>(i)] = 1.25; // 15:30 - 19:30 欧盘主交易段
+        for (int i = 39; i < 41; ++i) w[static_cast<size_t>(i)] = 1.5;  // 19:30 - 20:30 国内夜盘开盘
+        for (int i = 41; i < 46; ++i) w[static_cast<size_t>(i)] = 2.3;  // 20:30 - 23:00 美盘核心博弈
+        w[46] = 1.2;                                                     // 23:00 - 23:30 积存金尾盘
+        w[47] = 0.50;                                                    // 23:30 - 24:00 夜市延续
+    } else {
+        for (int i = 0; i < 5; ++i)   w[static_cast<size_t>(i)] = 1.1;
+        for (int i = 5; i < 18; ++i)  w[static_cast<size_t>(i)] = 0.45;
+        for (int i = 18; i < 21; ++i) w[static_cast<size_t>(i)] = 1.3;
+        for (int i = 21; i < 28; ++i) w[static_cast<size_t>(i)] = 0.55;
+        for (int i = 28; i < 31; ++i) w[static_cast<size_t>(i)] = 0.95;
+        for (int i = 31; i < 39; ++i) w[static_cast<size_t>(i)] = 1.3;
+        for (int i = 39; i < 41; ++i) w[static_cast<size_t>(i)] = 1.4;
+        for (int i = 41; i < 46; ++i) w[static_cast<size_t>(i)] = 2.3;
+        for (int i = 46; i < 48; ++i) w[static_cast<size_t>(i)] = 1.4;
+    }
 
     double s = std::accumulate(w.begin(), w.end(), 0.0);
     if (s > 0.0) {
@@ -86,19 +142,32 @@ std::vector<double> priorPeakWeights()
     return w;
 }
 
-std::vector<double> priorVarianceWeights()
+std::vector<double> priorVarianceWeights(bool isDomestic)
 {
-    // 分时段方差先验分布（按黄金日内波动率聚类规律：09:00-10:30 与 20:30-23:00 占显著更高方差）
-    std::vector<double> w(48, 0.5);
-    for (int i = 0; i < 5; ++i)   w[static_cast<size_t>(i)] = 1.1;  // 00:00 - 02:30
-    for (int i = 5; i < 18; ++i)  w[static_cast<size_t>(i)] = 0.25; // 02:30 - 09:00
-    for (int i = 18; i < 21; ++i) w[static_cast<size_t>(i)] = 1.9;  // 09:00 - 10:30
-    for (int i = 21; i < 28; ++i) w[static_cast<size_t>(i)] = 0.45; // 10:30 - 14:00
-    for (int i = 28; i < 31; ++i) w[static_cast<size_t>(i)] = 0.95; // 14:00 - 15:30
-    for (int i = 31; i < 39; ++i) w[static_cast<size_t>(i)] = 1.25; // 15:30 - 19:30
-    for (int i = 39; i < 41; ++i) w[static_cast<size_t>(i)] = 1.5;  // 19:30 - 20:30
-    for (int i = 41; i < 46; ++i) w[static_cast<size_t>(i)] = 2.6;  // 20:30 - 23:00
-    for (int i = 46; i < 48; ++i) w[static_cast<size_t>(i)] = 1.4;  // 23:00 - 24:00
+    std::vector<double> w(48, 0.0);
+    if (isDomestic) {
+        // 国内积存金分时段方差先验：休市时段 02:30-09:00 为 0，避免早盘开盘即被虚扣方差
+        for (int i = 0; i < 5; ++i)   w[static_cast<size_t>(i)] = 0.35; // 00:00 - 02:30 夜市尾盘
+        for (int i = 5; i < 18; ++i)  w[static_cast<size_t>(i)] = 0.0;  // 02:30 - 09:00 休市
+        for (int i = 18; i < 21; ++i) w[static_cast<size_t>(i)] = 2.1;  // 09:00 - 10:30 早盘释放隔夜缺口
+        for (int i = 21; i < 28; ++i) w[static_cast<size_t>(i)] = 0.45; // 10:30 - 14:00 午间收敛
+        for (int i = 28; i < 31; ++i) w[static_cast<size_t>(i)] = 0.95; // 14:00 - 15:30 亚尾欧初
+        for (int i = 31; i < 39; ++i) w[static_cast<size_t>(i)] = 1.30; // 15:30 - 19:30 欧盘主段
+        for (int i = 39; i < 41; ++i) w[static_cast<size_t>(i)] = 1.55; // 19:30 - 20:30 夜盘初开
+        for (int i = 41; i < 46; ++i) w[static_cast<size_t>(i)] = 2.65; // 20:30 - 23:00 美盘核心
+        w[46] = 1.25;                                                    // 23:00 - 23:30 积存金收尾
+        w[47] = 0.45;                                                    // 23:30 - 24:00 夜市延续
+    } else {
+        for (int i = 0; i < 5; ++i)   w[static_cast<size_t>(i)] = 1.15;
+        for (int i = 5; i < 18; ++i)  w[static_cast<size_t>(i)] = 0.35;
+        for (int i = 18; i < 21; ++i) w[static_cast<size_t>(i)] = 1.40;
+        for (int i = 21; i < 28; ++i) w[static_cast<size_t>(i)] = 0.45;
+        for (int i = 28; i < 31; ++i) w[static_cast<size_t>(i)] = 0.95;
+        for (int i = 31; i < 39; ++i) w[static_cast<size_t>(i)] = 1.30;
+        for (int i = 39; i < 41; ++i) w[static_cast<size_t>(i)] = 1.50;
+        for (int i = 41; i < 46; ++i) w[static_cast<size_t>(i)] = 2.60;
+        for (int i = 46; i < 48; ++i) w[static_cast<size_t>(i)] = 1.45;
+    }
 
     double s = std::accumulate(w.begin(), w.end(), 0.0);
     if (s > 0.0) {
@@ -107,9 +176,9 @@ std::vector<double> priorVarianceWeights()
     return w;
 }
 
-std::vector<double> blendPeakProbs(const std::vector<int>& histCounts)
+std::vector<double> blendPeakProbs(const std::vector<int>& histCounts, bool isDomestic)
 {
-    auto prior = priorPeakWeights();
+    auto prior = priorPeakWeights(isDomestic);
     if (histCounts.size() != 48)
         return prior;
     int N = 0;
@@ -134,9 +203,9 @@ std::vector<double> blendPeakProbs(const std::vector<int>& histCounts)
     return out;
 }
 
-std::vector<double> blendVarianceWeights(const std::vector<double>& histVarWeights)
+std::vector<double> blendVarianceWeights(const std::vector<double>& histVarWeights, bool isDomestic)
 {
-    auto prior = priorVarianceWeights();
+    auto prior = priorVarianceWeights(isDomestic);
     if (histVarWeights.size() != 48)
         return prior;
     double sumW = 0.0;
@@ -149,6 +218,10 @@ std::vector<double> blendVarianceWeights(const std::vector<double>& histVarWeigh
 
     std::vector<double> out(48, 0.0);
     for (int i = 0; i < 48; ++i) {
+        if (isDomestic && i >= 5 && i < 18) {
+            out[static_cast<size_t>(i)] = 0.0;
+            continue;
+        }
         const double hv = (std::isfinite(histVarWeights[static_cast<size_t>(i)]) && histVarWeights[static_cast<size_t>(i)] > 0.0)
                               ? (histVarWeights[static_cast<size_t>(i)] / sumW)
                               : 0.0;
@@ -351,7 +424,9 @@ RegressionLine fitSwingRegression(const std::vector<SwingT>& swings, size_t maxC
 
 } // namespace
 
-KalmanTrendState ForecastEngine::kalmanTrend(const std::vector<IntradayPoint>& points, double atr)
+KalmanTrendState ForecastEngine::kalmanTrend(const std::vector<IntradayPoint>& points,
+                                             double atr,
+                                             bool isDomesticGold)
 {
     KalmanTrendState st;
     if (points.size() < 2) {
@@ -370,7 +445,7 @@ KalmanTrendState ForecastEngine::kalmanTrend(const std::vector<IntradayPoint>& p
         return st;
 
     const double refPx = points.back().price > 0.0 ? points.back().price : points[firstValid].price;
-    const double effAtr = (atr > 0.05) ? atr : (refPx > 1000.0 ? refPx * 0.011 : refPx * 0.008);
+    const double effAtr = (atr > 0.05) ? atr : (isDomesticGold ? refPx * 0.009 : refPx * 0.011);
 
     // 测量噪声 R 与过程噪声基准 Q（按 ATR 自适应缩放，兼顾人民币克价与美元盎司）
     const double sigmaMeas = std::max(0.03, effAtr * 0.030);
@@ -439,55 +514,100 @@ KalmanTrendState ForecastEngine::kalmanTrend(const std::vector<IntradayPoint>& p
     return st;
 }
 
+double ForecastEngine::driftedBrownianMaxQuantile(double muRem, double sigmaRem, double targetProb)
+{
+    const double p = std::clamp(targetProb, 0.50, 0.995);
+    if (sigmaRem <= 1e-12)
+        return std::max(0.0, muRem);
+
+    double lo = 0.0;
+    double hi = std::max(0.0, muRem) + 5.0 * sigmaRem;
+    int expand = 0;
+    while (driftedBrownianMaxCdf(hi, muRem, sigmaRem) < p && expand < 8) {
+        hi *= 1.6;
+        ++expand;
+    }
+    for (int iter = 0; iter < 24; ++iter) {
+        const double mid = 0.5 * (lo + hi);
+        if (driftedBrownianMaxCdf(mid, muRem, sigmaRem) < p) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return 0.5 * (lo + hi);
+}
+
 VolatilityEstimate ForecastEngine::estimateVolatility(
     const std::vector<DailyBar>& bars,
     const std::vector<IntradayPoint>& intradayPoints,
-    double fallbackAtr)
+    double fallbackAtr,
+    bool isDomesticGold)
 {
     VolatilityEstimate est;
 
-    // 1) 基于日线 OHLC 计算 Garman-Klass 波动率与真实波幅序列，用于 HAR-RV 建模
+    // 1) Rogers-Satchell (抗趋势漂移) + Yang-Zhang (隔夜跳空) + Close-to-Close 退化保护
     std::vector<double> dailyRanges;
-    std::vector<double> gkVols;
+    std::vector<double> yzVols;
+    std::vector<double> logVars;
     dailyRanges.reserve(bars.size());
-    gkVols.reserve(bars.size());
+    yzVols.reserve(bars.size());
+    logVars.reserve(bars.size());
 
     double lastPrice = 0.0;
+    double prevValidClose = 0.0;
     for (size_t i = 0; i < bars.size(); ++i) {
         const auto& b = bars[i];
-        if (b.close > 0.0)
-            lastPrice = b.close;
-        if (b.high <= 0.0 || b.low <= 0.0 || b.high < b.low)
+        const double c = (b.close > 0.0) ? b.close : (b.high > 0.0 && b.low > 0.0 ? 0.5 * (b.high + b.low) : 0.0);
+        if (c <= 0.0)
             continue;
+        lastPrice = c;
 
-        const double o = (b.open > 0.0) ? b.open : b.close;
-        const double c = (b.close > 0.0) ? b.close : (0.5 * (b.high + b.low));
-        double tr = b.high - b.low;
-        double overnightJumpVar = 0.0;
-        if (i > 0 && bars[i - 1].close > 0.0) {
-            const double prevC = bars[i - 1].close;
-            tr = std::max({tr, std::abs(b.high - prevC), std::abs(b.low - prevC)});
-            if (o > 0.0) {
-                const double logGap = std::log(o / prevC);
-                overnightJumpVar = logGap * logGap;
-            }
+        const double h = (b.high > 0.0) ? std::max(b.high, c) : c;
+        const double l = (b.low > 0.0) ? std::min(b.low, c) : c;
+        const double o = (b.open > 0.0) ? std::clamp(b.open, l, h) : c;
+
+        double tr = std::max(0.0, h - l);
+        double overnightLogVar = 0.0;
+        double closeToCloseLogVar = 0.0;
+        if (prevValidClose > 0.0) {
+            tr = std::max({tr, std::abs(h - prevValidClose), std::abs(l - prevValidClose)});
+            const double logGap = std::log(o / prevValidClose);
+            overnightLogVar = logGap * logGap;
+            const double logCc = std::log(c / prevValidClose);
+            closeToCloseLogVar = logCc * logCc;
         }
+        prevValidClose = c;
 
-        double gkVar = 0.0;
-        if (b.high > b.low && o > 0.0 && c > 0.0) {
-            const double hl = std::log(b.high / b.low);
+        double dailyLogVar = 0.0;
+        const bool hasTrueOhlcRange = (h > l * (1.0 + 1e-6));
+        if (hasTrueOhlcRange && o > 0.0) {
+            const double ho = std::log(h / o);
+            const double hc = std::log(h / c);
+            const double lo = std::log(l / o);
+            const double lc = std::log(l / c);
             const double co = std::log(c / o);
-            // Garman-Klass (1980) 极值方差估计量
-            gkVar = std::max(0.0, 0.5 * hl * hl - (2.0 * std::log(2.0) - 1.0) * co * co);
+            const double rsVar = std::max(0.0, hc * ho + lc * lo);
+            const double hl = std::log(h / l);
+            const double gkVar = std::max(0.0, 0.5 * hl * hl - (2.0 * std::log(2.0) - 1.0) * co * co);
+            const double kYz = 0.16;
+            const double intradayVar = 0.60 * rsVar + 0.40 * gkVar;
+            dailyLogVar = overnightLogVar + kYz * (co * co) + (1.0 - kYz) * intradayVar;
+        } else if (closeToCloseLogVar > 0.0) {
+            // 仅收盘价种子日线 (H == L)：回退到收盘对数收益方差，避免零方差低估
+            dailyLogVar = closeToCloseLogVar;
         }
-        const double totalLogVar = gkVar + 0.5 * overnightJumpVar;
-        // 几何布朗运动 E[(H-L)/P] ≈ sqrt(8/pi) * sigma ≈ 1.5958 * sigma
-        const double gkPriceRange = (c > 0.0) ? (1.5958 * c * std::sqrt(totalLogVar)) : tr;
-        const double blendedRange = (tr > 0.0 && gkPriceRange > 0.0)
-                                        ? (0.55 * tr + 0.45 * gkPriceRange)
-                                        : std::max(tr, gkPriceRange);
-        dailyRanges.push_back(blendedRange);
-        gkVols.push_back(gkPriceRange);
+
+        // E[(H-L)/P] = sqrt(8/pi) * sigma ≈ 1.59577 * sigma
+        const double yzPriceRange = (dailyLogVar > 0.0) ? (1.59577 * c * std::sqrt(dailyLogVar)) : tr;
+        const double blendedRange = (tr > 0.0 && yzPriceRange > 0.0)
+                                        ? (hasTrueOhlcRange ? (0.45 * tr + 0.55 * yzPriceRange) : yzPriceRange)
+                                        : std::max(tr, yzPriceRange);
+        if (blendedRange > 0.0) {
+            dailyRanges.push_back(blendedRange);
+            yzVols.push_back(yzPriceRange > 0.0 ? yzPriceRange : blendedRange);
+            logVars.push_back(dailyLogVar > 0.0 ? dailyLogVar : std::pow(blendedRange / (1.59577 * c), 2));
+        }
     }
 
     if (!intradayPoints.empty() && intradayPoints.back().price > 0.0) {
@@ -506,20 +626,29 @@ VolatilityEstimate ForecastEngine::estimateVolatility(
         const double rv1 = dailyRanges.back();
         const double rv5 = meanTail(dailyRanges, 5);
         const double rv22 = meanTail(dailyRanges, 22);
-        // Corsi (2009) HAR-RV 凸组合：同时刻画短期脉冲、周度聚集与月度长记忆
-        est.harRvRange = 0.25 * rv1 + 0.45 * rv5 + 0.30 * rv22;
-        est.garmanKlassVol = gkVols.empty() ? est.harRvRange : meanTail(gkVols, 10);
+        const double harBase = 0.28 * rv1 + 0.47 * rv5 + 0.25 * rv22;
+
+        // RiskMetrics EWMA (λ=0.80) 提升波动率体制切换响应速度
+        double ewmaVar = logVars.front();
+        constexpr double lambda = 0.80;
+        for (size_t i = 1; i < logVars.size(); ++i) {
+            ewmaVar = lambda * ewmaVar + (1.0 - lambda) * logVars[i];
+        }
+        est.ewmaVolRange = (lastPrice > 0.0 && ewmaVar > 0.0) ? (1.59577 * lastPrice * std::sqrt(ewmaVar)) : harBase;
+        est.harRvRange = 0.72 * harBase + 0.28 * est.ewmaVolRange;
+        est.garmanKlassVol = yzVols.empty() ? est.harRvRange : meanTail(yzVols, 10);
         est.regimeVolRatio = (rv22 > 1e-9) ? std::clamp(rv5 / rv22, 0.5, 2.5) : 1.0;
         est.effectiveAtr = (fallbackAtr > 0.0) ? (0.35 * fallbackAtr + 0.65 * est.harRvRange) : est.harRvRange;
         est.valid = est.harRvRange > 0.0;
     } else if (fallbackAtr > 0.0) {
         est.harRvRange = fallbackAtr;
         est.garmanKlassVol = fallbackAtr;
+        est.ewmaVolRange = fallbackAtr;
         est.effectiveAtr = fallbackAtr;
         est.valid = true;
     }
 
-    // 2) 日内已实现波动率微调：若当日已有 >= 20 个有效分钟级变化，用已实现方差率补充实时波动感知
+    // 2) 日内已实现波动率微调：显式按品种交易时长缩放（彻底移除价格阈值猜品种误判）
     if (intradayPoints.size() >= 20 && lastPrice > 0.0) {
         double sumSqDiff = 0.0;
         double spanMins = 0.0;
@@ -530,20 +659,20 @@ VolatilityEstimate ForecastEngine::estimateVolatility(
             const double dtMin = (intradayPoints[i].epochMs > intradayPoints[i - 1].epochMs)
                                      ? static_cast<double>(intradayPoints[i].epochMs - intradayPoints[i - 1].epochMs) / 60000.0
                                      : 1.0;
-            if (dtMin > 25.0) continue; // 忽略停盘跨段跳变
-            const double d = p1 - p0;
-            sumSqDiff += d * d;
+            if (dtMin > 25.0) continue;
+            const double maxStep = lastPrice * 0.04;
+            const double dc = std::clamp(p1 - p0, -maxStep, maxStep);
+            sumSqDiff += dc * dc;
             spanMins += std::clamp(dtMin, 0.05, 10.0);
         }
         if (spanMins >= 20.0 && sumSqDiff > 0.0) {
-            // 国内积存金活跃交易约 870 分钟 (09:00-23:30)，按扩散缩放推算全日波动率
-            const double fullDayMins = (lastPrice > 1000.0) ? 1380.0 : 870.0;
+            const double fullDayMins = isDomesticGold ? 870.0 : 1380.0;
             const double sigmaIntradayDay = std::sqrt(sumSqDiff * (fullDayMins / spanMins));
-            // 日内极大极小差约 1.60 * 日内标准差（高频率下比值略高于日线，保守取 1.45）
-            est.intradayRv = sigmaIntradayDay * 1.45;
+            est.intradayRv = sigmaIntradayDay * 1.48;
             if (est.harRvRange > 0.0) {
                 const double wIntraday = std::clamp(spanMins / 360.0, 0.05, 0.25);
-                est.harRvRange = (1.0 - wIntraday) * est.harRvRange + wIntraday * std::clamp(est.intradayRv, est.harRvRange * 0.45, est.harRvRange * 2.0);
+                est.harRvRange = (1.0 - wIntraday) * est.harRvRange
+                                 + wIntraday * std::clamp(est.intradayRv, est.harRvRange * 0.45, est.harRvRange * 2.0);
             } else {
                 est.harRvRange = est.intradayRv;
                 est.effectiveAtr = est.intradayRv;
@@ -555,20 +684,26 @@ VolatilityEstimate ForecastEngine::estimateVolatility(
     return est;
 }
 
-double ForecastEngine::computeConformalScale(
+ConformalScaleResult ForecastEngine::computeAsymmetricConformalScale(
     const std::vector<double>& recentPredHighs,
     const std::vector<double>& recentPredLows,
     const std::vector<double>& recentActHighs,
     const std::vector<double>& recentActLows,
     double targetCoverage)
 {
+    ConformalScaleResult res;
     const size_t n = std::min({recentPredHighs.size(), recentPredLows.size(),
                                recentActHighs.size(), recentActLows.size()});
     if (n < 5)
-        return 1.0;
+        return res;
 
-    std::vector<double> ratios;
-    ratios.reserve(n);
+    std::vector<double> symRatios;
+    std::vector<double> highRatios;
+    std::vector<double> lowRatios;
+    symRatios.reserve(n);
+    highRatios.reserve(n);
+    lowRatios.reserve(n);
+
     for (size_t i = 0; i < n; ++i) {
         const double ph = recentPredHighs[i];
         const double pl = recentPredLows[i];
@@ -578,20 +713,50 @@ double ForecastEngine::computeConformalScale(
             continue;
         const double predHalf = std::max(0.10, 0.5 * (ph - pl));
         const double mid = 0.5 * (ph + pl);
-        const double reqHalf = std::max(ah - mid, mid - al);
-        ratios.push_back(std::clamp(reqHalf / predHalf, 0.5, 2.2));
+        const double reqHigh = std::max(0.0, ah - mid);
+        const double reqLow = std::max(0.0, mid - al);
+        const double reqSym = std::max(reqHigh, reqLow);
+        symRatios.push_back(std::clamp(reqSym / predHalf, 0.5, 2.2));
+        highRatios.push_back(std::clamp(reqHigh / predHalf, 0.45, 2.2));
+        lowRatios.push_back(std::clamp(reqLow / predHalf, 0.45, 2.2));
     }
-    if (ratios.size() < 5)
-        return 1.0;
 
-    std::sort(ratios.begin(), ratios.end());
-    const double q = std::clamp(targetCoverage, 0.50, 0.95);
-    const size_t idx = std::min(ratios.size() - 1,
-                                static_cast<size_t>(std::ceil(q * static_cast<double>(ratios.size()))) - 1);
-    const double empiricalQuantile = ratios[idx];
-    // 样本量小时向 1.0 收缩，避免少数异常样本过度放大区间
-    const double alpha = std::min(1.0, static_cast<double>(ratios.size()) / 20.0);
-    return std::clamp(1.0 + alpha * (empiricalQuantile - 1.0), 0.78, 1.45);
+    const size_t m = symRatios.size();
+    res.sampleCount = static_cast<int>(m);
+    if (m < 5)
+        return res;
+
+    auto empQuantile = [](std::vector<double>& v, double qProb) -> double {
+        std::sort(v.begin(), v.end());
+        const size_t rank = static_cast<size_t>(std::ceil(qProb * static_cast<double>(v.size() + 1)));
+        const size_t idx = std::min(v.size() - 1, (rank > 0 ? rank - 1 : 0));
+        return v[idx];
+    };
+
+    const double qSym = std::clamp(targetCoverage, 0.50, 0.95);
+    const double qSide = std::clamp(1.0 - 0.5 * (1.0 - qSym), 0.70, 0.975);
+    const double alpha = std::min(1.0, static_cast<double>(m) / 20.0);
+
+    const double empSym = empQuantile(symRatios, qSym);
+    const double empHi = empQuantile(highRatios, qSide);
+    const double empLo = empQuantile(lowRatios, qSide);
+
+    res.symmetricScale = std::clamp(1.0 + alpha * (empSym - 1.0), 0.78, 1.45);
+    res.highScale = std::clamp(1.0 + alpha * (empHi - 1.0), 0.75, 1.50);
+    res.lowScale = std::clamp(1.0 + alpha * (empLo - 1.0), 0.75, 1.50);
+    return res;
+}
+
+double ForecastEngine::computeConformalScale(
+    const std::vector<double>& recentPredHighs,
+    const std::vector<double>& recentPredLows,
+    const std::vector<double>& recentActHighs,
+    const std::vector<double>& recentActLows,
+    double targetCoverage)
+{
+    return computeAsymmetricConformalScale(
+               recentPredHighs, recentPredLows, recentActHighs, recentActLows, targetCoverage)
+        .symmetricScale;
 }
 
 std::vector<IntradayPoint> ForecastEngine::resamplePoints(const std::vector<IntradayPoint>& points, int intervalMinutes)
@@ -677,11 +842,14 @@ DayRangeForecast ForecastEngine::dayRangeWithContext(const std::vector<IntradayP
     const double stdev = std::sqrt(var / static_cast<double>(std::max(1, w - 1)));
     const double rangeSoFar = std::max(0.01, actHigh - actLow);
 
-    // 1) 波动率估计（HAR-RV + Garman-Klass + 日内 RV）与分时段方差曲线
-    const auto volEst = estimateVolatility(ctx.dailyBars, points, ctx.atr);
+    const bool isDomestic = ctx.isDomesticGold && isDomesticGoldSource(ctx.source);
+
+    // 1) 波动率估计（Yang-Zhang/Rogers-Satchell + EWMA + HAR-RV + 日内 RV）与分时段方差曲线
+    const auto volEst = estimateVolatility(ctx.dailyBars, points, ctx.atr, isDomestic);
+    const double fallbackAtrDefault = isDomestic ? (lastPrice * 0.009) : (lastPrice * 0.011);
     const double effAtrVal = (volEst.valid && volEst.effectiveAtr > 0.0)
                                  ? volEst.effectiveAtr
-                                 : ((ctx.atr > 0.0) ? ctx.atr : (lastPrice > 1000.0 ? 25.0 : 4.0));
+                                 : ((ctx.atr > 0.0) ? ctx.atr : fallbackAtrDefault);
 
     // 市场状态判定
     MarketRegime regime = ctx.multiDayTrend.valid ? ctx.multiDayTrend.regime : MarketRegime::LowVolRange;
@@ -696,43 +864,70 @@ DayRangeForecast ForecastEngine::dayRangeWithContext(const std::vector<IntradayP
     const int curMin = minuteOfDayFromEpochMs(points.back().epochMs);
     const int curBucket = std::clamp(curMin / 30, 0, 47);
 
-    // 使用 48 桶时段方差曲线计算剩余未释放波动率比例（替代粗糙的 sqrt(1 - dayFraction)）
-    const auto varWeights = blendVarianceWeights(ctx.historicalBucketVarWeights);
+    // 使用 48 桶分品种时段方差曲线计算剩余未释放波动率比例
+    const auto varWeights = blendVarianceWeights(ctx.historicalBucketVarWeights, isDomestic);
     double remainVarFrac = 0.0;
     {
         const double minIntoBucket = static_cast<double>(curMin % 30) / 30.0;
-        remainVarFrac += varWeights[static_cast<size_t>(curBucket)] * std::clamp(1.0 - minIntoBucket, 0.05, 1.0);
-        for (int b = curBucket + 1; b < 48; ++b) {
-            remainVarFrac += varWeights[static_cast<size_t>(b)];
+        if (isDomestic && curBucket >= 5 && curBucket < 18) {
+            // 处于国内休市窗口 (02:30-09:00) 或非交易时刻采样：回退到显式传入的 dayFraction 剩余进度
+            remainVarFrac = std::clamp(1.0 - dayFraction, 0.025, 1.0);
+        } else if (isDomestic && curBucket < 5) {
+            remainVarFrac += varWeights[static_cast<size_t>(curBucket)] * std::clamp(1.0 - minIntoBucket, 0.05, 1.0);
+            for (int b = curBucket + 1; b < 5; ++b) {
+                remainVarFrac += varWeights[static_cast<size_t>(b)];
+            }
+        } else {
+            remainVarFrac += varWeights[static_cast<size_t>(curBucket)] * std::clamp(1.0 - minIntoBucket, 0.05, 1.0);
+            for (int b = curBucket + 1; b < 48; ++b) {
+                remainVarFrac += varWeights[static_cast<size_t>(b)];
+            }
+            if (isDomestic) {
+                for (int b = 0; b < 5; ++b) {
+                    remainVarFrac += varWeights[static_cast<size_t>(b)];
+                }
+            }
         }
     }
-    // 针对 09:00-23:30 积存金交易时钟若出现次日 00:00-02:30 样本的边界保护
     if (dayFraction >= 0.90) {
-        remainVarFrac = std::min(remainVarFrac, std::max(0.03, 1.0 - dayFraction));
+        remainVarFrac = std::min(remainVarFrac, std::max(0.025, 1.0 - dayFraction));
     }
-    const double remain = std::clamp(remainVarFrac, 0.03, 1.0);
+    const double remain = std::clamp(remainVarFrac, 0.025, 1.0);
     const double timeScale = std::sqrt(remain);
     out.remainVolRatio = timeScale;
 
-    // 2) 全日预期振幅（状态自适应上限 + 共形区间校准）
+    // 2) 全日无偏预期振幅（去除尾盘虚增与共形二次耦合截断）
     const double pctFloor = lastPrice * (regime == MarketRegime::LowVolRange ? 0.0040 : 0.0055);
-    const double pctCeil = lastPrice * (regime == MarketRegime::HighVolCrisis ? 0.0420 : (regime == MarketRegime::Trending ? 0.0300 : 0.0220));
+    const double pctCeil = lastPrice * (regime == MarketRegime::HighVolCrisis ? 0.0450 : (regime == MarketRegime::Trending ? 0.0320 : 0.0240));
 
-    double expectedFullRange = 0.0;
+    double baseFullRange = 0.0;
     if (volEst.valid && volEst.harRvRange > 0.0) {
-        expectedFullRange = std::clamp(volEst.harRvRange * (0.90 + 0.25 * (1.0 - timeScale)), pctFloor, pctCeil);
+        baseFullRange = std::clamp(volEst.harRvRange, pctFloor, pctCeil);
     } else if (ctx.atr > 0.0) {
-        expectedFullRange = std::clamp(ctx.atr * (0.85 + 0.35 * (1.0 - timeScale)), pctFloor, pctCeil);
+        baseFullRange = std::clamp(ctx.atr, pctFloor, pctCeil);
     } else {
-        expectedFullRange = std::max({rangeSoFar * 1.25, stdev * 4.2, pctFloor});
-        expectedFullRange = std::min(expectedFullRange, pctCeil);
+        baseFullRange = std::clamp(std::max({rangeSoFar * 1.20, stdev * 4.0, pctFloor}), pctFloor, pctCeil);
     }
-    const double conformalMult = std::clamp(ctx.conformalScale, 0.78, 1.45);
-    expectedFullRange = std::clamp(expectedFullRange * conformalMult, pctFloor, pctCeil);
-    out.harExpectedRange = expectedFullRange;
+
+    // 盘中已实现振幅动态修正：爆发日平滑上修，窄幅日适度收敛
+    const double spentFrac = std::max(0.15, 1.0 - remain);
+    const double impliedFullRange = rangeSoFar / std::sqrt(spentFrac);
+    const double wRealized = std::clamp((spentFrac - 0.15) * 0.40, 0.0, 0.30);
+    const double rawExpectedFullRange = std::clamp(
+        (1.0 - wRealized) * baseFullRange + wRealized * std::clamp(impliedFullRange, baseFullRange * 0.55, baseFullRange * 1.85),
+        pctFloor, pctCeil);
+
+    const double conformalSym = std::clamp(ctx.conformalScale, 0.78, 1.45);
+    const double conformalHi = (ctx.conformalHighScale > 0.0)
+                                   ? std::clamp(ctx.conformalHighScale, 0.75, 1.50)
+                                   : conformalSym;
+    const double conformalLo = (ctx.conformalLowScale > 0.0)
+                                   ? std::clamp(ctx.conformalLowScale, 0.75, 1.50)
+                                   : conformalSym;
+    out.harExpectedRange = std::clamp(rawExpectedFullRange * conformalSym, pctFloor, pctCeil);
 
     // 3) 2D 卡尔曼滤波：提取无毛刺瞬时价格与速度
-    const auto kf = kalmanTrend(points, effAtrVal);
+    const auto kf = kalmanTrend(points, effAtrVal, isDomestic);
     out.kalmanSlopePerMin = kf.valid ? kf.velocityPerMin : 0.0;
     out.kalmanVelocityZ = kf.valid ? kf.velocityZ : 0.0;
 
@@ -874,7 +1069,7 @@ DayRangeForecast ForecastEngine::dayRangeWithContext(const std::vector<IntradayP
     out.lowAlreadyInProb = std::clamp(lip, 0.05, 0.95);
 
     // 5) 贝叶斯混合时间概率与归一化
-    auto probs = blendPeakProbs(ctx.historicalPeakBucketCounts);
+    auto probs = blendPeakProbs(ctx.historicalPeakBucketCounts, isDomestic);
     redistributePastBuckets(probs, curBucket, highInPast);
 
     int bestFutureBucket = -1;
@@ -933,64 +1128,69 @@ DayRangeForecast ForecastEngine::dayRangeWithContext(const std::vector<IntradayP
         else                     out.predLowTimeWindow = "22:30 - 24:00 (美盘后程支撑)";
     }
 
-    // 6) 多因子非对称漂移 + 剩余预算融合区间预测（彻底修复原 up/down 死代码）
-    const double minGap = std::max(lastPrice * 0.0008, 0.15);
+    // 6) 多因子非对称漂移 + Bachelier-Lévy 漂移布朗运行极值精确分位数 + 非对称共形校准
+    const double minGap = std::max(lastPrice * 0.0005, isDomestic ? 0.12 : 0.50);
     const double basePrice = (ctx.prevClose > 0.0) ? ctx.prevClose : points.front().price;
 
     double driftBias = 0.0;
     if (ctx.multiDayTrend.valid) {
-        driftBias += ctx.multiDayTrend.score * 0.10; // ±0.10
+        driftBias += std::clamp(ctx.multiDayTrend.score, -1.0, 1.0) * 0.11;
     }
     if (ctx.prevClose > 0.0) {
         const double gap = (lastPrice - ctx.prevClose) / ctx.prevClose;
-        driftBias += std::clamp(gap * 8.0, -0.06, 0.06);
+        driftBias += std::clamp(gap * 7.5, -0.06, 0.06);
     }
     if (kf.valid) {
-        driftBias += std::clamp(kf.velocityZ * 0.02, -0.05, 0.05);
+        driftBias += std::clamp(kf.velocityZ * 0.022, -0.06, 0.06);
     }
     if (std::abs(ctx.crossMarketLeadSignal) > 0.1) {
-        driftBias += std::clamp(ctx.crossMarketLeadSignal * 0.025, -0.05, 0.05);
+        driftBias += std::clamp(ctx.crossMarketLeadSignal * 0.028, -0.06, 0.06);
     }
     if (std::abs(ctx.sentimentScore) > 0.1) {
         driftBias += std::clamp(ctx.sentimentScore * 0.012, -0.05, 0.05);
     }
+    driftBias = std::clamp(driftBias, -0.30, 0.30);
 
     const double upRatio = std::clamp(0.50 + driftBias, 0.30, 0.70);
     const double downRatio = 1.0 - upRatio;
 
-    const double tailExpansion = std::max(minGap * 1.5, effAtrVal * 0.16 * timeScale);
-    const double fullBudget = std::max(expectedFullRange, rangeSoFar + tailExpansion);
-    const double anchorHigh = basePrice + fullBudget * upRatio;
-    const double anchorLow  = basePrice - fullBudget * downRatio;
-
-    // 布朗运动反射原理分位数投影：由当前现价出发，结合剩余方差比例与共形校准因子构建 80% 联合覆盖极值带
-    const double dailySigmaEst = std::max(minGap * 2.0, (expectedFullRange / std::max(0.75, conformalMult)) / 1.52);
+    // E[max - min] = sqrt(8/pi) * sigma ≈ 1.59577 * sigma => 反推无偏日扩散标准差
+    const double dailySigmaEst = std::max(minGap * 2.0, rawExpectedFullRange / 1.48);
     const double sigmaRem = dailySigmaEst * timeScale;
-    const double qZ = 1.48 * conformalMult;
-    const double upMult = std::clamp(1.0 + driftBias * 1.35, 0.62, 1.45);
-    const double downMult = std::clamp(1.0 - driftBias * 1.35, 0.62, 1.45);
+    const double dailyMuEst = driftBias * 1.85 * dailySigmaEst;
+    const double muRem = dailyMuEst * remain;
 
-    const double reflHigh = lastPrice + qZ * sigmaRem * upMult;
-    const double reflLow  = lastPrice - qZ * sigmaRem * downMult;
+    // Bachelier-Lévy 精确运行极值分位数 (单侧 88.5%，联合覆盖 ~80%) + 上下沿独立共形校准
+    constexpr double kTargetTailProb = 0.895;
+    const double qUpExcursion = driftedBrownianMaxQuantile(muRem, sigmaRem, kTargetTailProb) * conformalHi;
+    const double qDownExcursion = driftedBrownianMaxQuantile(-muRem, sigmaRem, kTargetTailProb) * conformalLo;
 
-    // 日初适当参考前收中轴锚点，随着日内进展由现价反射分位数主导
-    const double wAnchor = std::clamp(0.28 * (1.0 - dayFraction), 0.05, 0.28);
+    const double reflHigh = lastPrice + qUpExcursion;
+    const double reflLow  = lastPrice - qDownExcursion;
+
+    const double tailExpansion = std::max(minGap * 1.5, effAtrVal * 0.14 * timeScale);
+    const double fullBudgetHi = std::max(rawExpectedFullRange * conformalHi, rangeSoFar + tailExpansion);
+    const double fullBudgetLo = std::max(rawExpectedFullRange * conformalLo, rangeSoFar + tailExpansion);
+    const double anchorHigh = basePrice + fullBudgetHi * upRatio;
+    const double anchorLow  = basePrice - fullBudgetLo * downRatio;
+
+    const double wAnchor = std::clamp(0.22 * (1.0 - dayFraction), 0.02, 0.22);
     const double projHigh = (1.0 - wAnchor) * reflHigh + wAnchor * anchorHigh;
     const double projLow  = (1.0 - wAnchor) * reflLow  + wAnchor * anchorLow;
 
-    double predHigh = std::max(actHigh + minGap * 0.5, projHigh);
-    if (out.highAlreadyInProb >= 0.85 && dayFraction >= 0.80) {
-        predHigh = actHigh + minGap * 0.5;
+    double predHigh = std::max(actHigh + minGap * 0.4, projHigh);
+    if (out.highAlreadyInProb >= 0.82 && dayFraction >= 0.78) {
+        predHigh = actHigh + minGap * 0.4;
     } else if (lastPrice >= predHigh) {
-        predHigh = lastPrice + std::max(minGap * 2.0, sigmaRem * 0.35);
+        predHigh = lastPrice + std::max(minGap * 1.5, sigmaRem * 0.30);
     }
     out.remainingUpside = std::max(0.0, predHigh - lastPrice);
 
-    double predLow = std::min(actLow - minGap * 0.5, projLow);
-    if (out.lowAlreadyInProb >= 0.85 && dayFraction >= 0.80) {
-        predLow = actLow - minGap * 0.5;
+    double predLow = std::min(actLow - minGap * 0.4, projLow);
+    if (out.lowAlreadyInProb >= 0.82 && dayFraction >= 0.78) {
+        predLow = actLow - minGap * 0.4;
     } else if (lastPrice <= predLow) {
-        predLow = lastPrice - std::max(minGap * 2.0, sigmaRem * 0.35);
+        predLow = lastPrice - std::max(minGap * 1.5, sigmaRem * 0.30);
     }
 
     const bool isUptrendSoFar = (normSlope > 0.04) || (pos >= 0.65 && normSlope >= 0.0);
@@ -1136,7 +1336,8 @@ MultiDayTrend ForecastEngine::multiDayTrendFromBars(const std::vector<DailyBar>&
         return t;
 
     t.atr14 = computeWilderAtrFromBars(bars, 14);
-    const auto vol = estimateVolatility(bars, {}, t.atr14);
+    const bool isDom = bars.empty() ? true : isDomesticGoldSource(bars.back().source);
+    const auto vol = estimateVolatility(bars, {}, t.atr14, isDom);
     if (vol.valid && vol.regimeVolRatio >= 1.35) {
         t.regime = MarketRegime::HighVolCrisis;
     }
@@ -1160,7 +1361,7 @@ PatternResult ForecastEngine::identifyPattern(const std::vector<IntradayPoint>& 
     if (curPx <= 0.0)
         return res;
 
-    const double effAtr = (cfg.atr > 0.05) ? cfg.atr : (curPx > 1000.0 ? curPx * 0.011 : curPx * 0.008);
+    const double effAtr = (cfg.atr > 0.05) ? cfg.atr : (cfg.isDomesticGold ? curPx * 0.009 : curPx * 0.011);
     const double breakBuffer = std::clamp(curPx * 0.0003, 0.08, 0.25);
 
     struct SwingPoint {
@@ -1247,7 +1448,7 @@ PatternResult ForecastEngine::identifyPattern(const std::vector<IntradayPoint>& 
     }
 
     const double minAmpRatio = (cfg.feeRate > 0.0005) ? std::max(cfg.feeRate * 1.5, 0.0055) : 0.0030;
-    const double minAmpAbs = (curPx > 1000.0) ? 5.0 : 2.0;
+    const double minAmpAbs = cfg.isDomesticGold ? std::max(2.0, curPx * 0.0025) : std::max(5.0, curPx * 0.0020);
     const double requiredAmp = std::max(curPx * minAmpRatio, minAmpAbs);
 
     auto enrichResult = [&](PatternResult& r) {
@@ -1281,7 +1482,7 @@ PatternResult ForecastEngine::identifyPattern(const std::vector<IntradayPoint>& 
             r.netReward = std::max(0.0, sellProceeds - buyCost);
             r.netRisk = std::max(0.05, buyCost - stopProceeds);
             r.rrr = (r.netRisk > 0.05) ? std::max(0.0, r.netReward / r.netRisk) : 0.0;
-            const double atrDist = effAtr * (curPx > 1000.0 ? 1.8 : 1.5);
+            const double atrDist = effAtr * (cfg.isDomesticGold ? 1.5 : 1.8);
             r.atrTrailingStop = std::max(stopLoss, curPx - atrDist);
 
             const double minProfitReq = (fee > 0.0) ? std::max(1.2, curPx * fee * 0.45) : 1.0;
@@ -1313,7 +1514,7 @@ PatternResult ForecastEngine::identifyPattern(const std::vector<IntradayPoint>& 
             r.netReward = (fee > 0.0) ? (curPx * (1.0 - fee) - target) : (curPx - target);
             r.netRisk = (fee > 0.0) ? (stopLoss - curPx * (1.0 - fee)) : (stopLoss - curPx);
             r.rrr = (r.netRisk > 0.05) ? std::max(0.0, r.netReward / r.netRisk) : 0.0;
-            const double atrDist = effAtr * (curPx > 1000.0 ? 1.8 : 1.5);
+            const double atrDist = effAtr * (cfg.isDomesticGold ? 1.5 : 1.8);
             r.atrTrailingStop = curPx + atrDist;
         } else {
             r.atrTrailingStop = 0.0;
@@ -2090,7 +2291,7 @@ ConfluenceDecision ForecastEngine::evaluateDecision(
         return res;
 
     res.valid = true;
-    const double effAtr = cfg.atr > 0.2 ? cfg.atr : (curPx > 1000.0 ? 25.0 : 4.0);
+    const double effAtr = cfg.atr > 0.2 ? cfg.atr : (cfg.isDomesticGold ? curPx * 0.009 : curPx * 0.011);
     const MarketRegime regime = cfg.multiDayTrend.valid ? cfg.multiDayTrend.regime : MarketRegime::LowVolRange;
     res.regime = regime;
 

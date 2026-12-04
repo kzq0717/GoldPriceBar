@@ -318,6 +318,14 @@ void PriceService::onChartSeedFinished(QNetworkReply *reply) {
             apiLatestDate = rawDt.date();
     }
 
+    // 严格校验接口返回的分时日期是否为今日，避免周末/节假日/盘前把上一交易日走势强行写入今日日线与分时库
+    if (!apiLatestDate.isValid() || apiLatestDate != today) {
+        Logger::info(QStringLiteral("PriceService: chart seed date (%1) != today (%2), skipping today's bar/extreme overwrite")
+                         .arg(apiLatestDate.isValid() ? apiLatestDate.toString(Qt::ISODate) : QStringLiteral("invalid"),
+                              today.toString(Qt::ISODate)));
+        return;
+    }
+
     for (const QJsonValue &v : arr) {
         if (!v.isObject())
             continue;
@@ -327,14 +335,11 @@ void PriceService::onChartSeedFinished(QNetworkReply *reply) {
         if (t <= 0 || p <= 0.0)
             continue;
         const QDateTime rawDt = QDateTime::fromSecsSinceEpoch(t);
-        if (!rawDt.isValid())
+        if (!rawDt.isValid() || rawDt.date() != today)
             continue;
-        if (apiLatestDate.isValid() && rawDt.date() != apiLatestDate)
-            continue;
-        const QDateTime alignedDt(today, rawDt.time());
-        // 只统计截至当前时刻的点（防止异常未来时间戳）
-        if (alignedDt.isValid() && alignedDt <= nowDt)
-            chartPoints.append({alignedDt.toSecsSinceEpoch(), p});
+        // 只统计截至当前时刻的真实当日点（防止异常未来时间戳）
+        if (rawDt <= nowDt)
+            chartPoints.append({rawDt.toSecsSinceEpoch(), p});
     }
 
     if (chartPoints.isEmpty())

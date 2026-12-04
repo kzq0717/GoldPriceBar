@@ -9,6 +9,7 @@
 #include <QPair>
 #include <vector>
 #include "goldsdk/types.hpp"
+#include "goldsdk/forecast.hpp"
 
 /**
  * SQLite 行情与建模数据
@@ -126,8 +127,11 @@ public:
     /** 基于 secondary_quotes 计算跨市场内外盘领先信号 Z-Score（正值表示外盘强于内盘） */
     double computeCrossMarketLeadSignal(const QString& primarySource = QString()) const;
 
-    /** 基于历史已结算预测残差计算自适应共形区间校准因子 */
+    /** 基于按日聚合的历史已结算预测残差计算自适应共形区间校准因子（对称兼容） */
     double computeAdaptiveConformalScale(const QString& source = QString(), int limit = 30) const;
+
+    /** 按交易日聚合的非对称共形校准（1 交易日 = 1 独立样本，避免单日高频刷库占满窗口） */
+    goldsdk::ConformalScaleResult computeAsymmetricConformalScale(const QString& source = QString(), int maxDays = 30) const;
 
     /** 查询前一交易日收盘价 */
     double previousClose(const QString& source = QString()) const;

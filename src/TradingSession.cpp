@@ -56,5 +56,5 @@ QString TradingSession::hoursDescription(const QString& source)
     const std::string src = goldsdk::TradingSession::normalizeSource(source.toStdString());
     if (src == "gj")
         return QStringLiteral("伦敦金约：周一07:00–周六04:00（北京时间，示意）");
-    return QStringLiteral("积存金约：工作日 09:00–23:30（北京时间，示意）");
+    return QStringLiteral("积存金约：周一至周五 09:00–次日02:30（北京时间，示意）");
 }

@@ -57,9 +57,14 @@ bool TradingSession::isTradingNow(const std::string& source, const std::tm* loca
             return minutes >= 7 * 60;
         return true;
     }
-    if (dow == 6 || dow == 7)
+    // 国内银行积存金 / 上金所主交易时段：周一至周五 09:00–24:00，以及周二至周六 00:00–02:30 夜市延续
+    if (dow == 7)
         return false;
-    return minutes >= 9 * 60 && minutes <= 23 * 60 + 30;
+    if (dow == 6)
+        return minutes <= 2 * 60 + 30;
+    if (dow == 1)
+        return minutes >= 9 * 60;
+    return (minutes <= 2 * 60 + 30) || (minutes >= 9 * 60);
 }
 
 std::string TradingSession::statusText(const std::string& source, const std::tm* localTm)
@@ -78,7 +83,7 @@ std::string TradingSession::statusText(const std::string& source, const std::tm*
             return "pre_open";
         return "closed";
     }
-    if (dow == 6 || dow == 7)
+    if (dow == 7 || (dow == 6 && minutes > 2 * 60 + 30))
         return "weekend_closed";
     if (minutes < 9 * 60)
         return "pre_open";
@@ -90,7 +95,7 @@ std::string TradingSession::hoursDescription(const std::string& source)
     const std::string src = normalizeSource(source);
     if (src == "gj")
         return "XAU approx Mon 07:00 - Sat 04:00 (Beijing, indicative)";
-    return "Accum. gold approx weekdays 09:00 - 23:30 (Beijing, indicative)";
+    return "Accum. gold approx Mon-Fri 09:00 - next 02:30 (Beijing, indicative)";
 }
 
 } // namespace goldsdk
