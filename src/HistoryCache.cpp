@@ -90,18 +90,16 @@ void HistoryCache::replaceFromChart(const QVector<QPair<qint64, double>>& chartP
             apiLatestDate = rawDt.date();
     }
 
+    if (!apiLatestDate.isValid() || apiLatestDate != today)
+        return;
+
     for (const auto& pt : chartPoints) {
         if (pt.first <= 0 || pt.second <= 0.0)
             continue;
         const QDateTime rawDt = QDateTime::fromSecsSinceEpoch(pt.first);
-        if (!rawDt.isValid())
+        if (!rawDt.isValid() || rawDt.date() != today || rawDt > nowDt)
             continue;
-        if (apiLatestDate.isValid() && rawDt.date() != apiLatestDate)
-            continue;
-        const QDateTime dt(today, rawDt.time());
-        if (!dt.isValid() || dt > nowDt)
-            continue;
-        m_points.append({dt, pt.second});
+        m_points.append({rawDt, pt.second});
     }
 
     std::sort(m_points.begin(), m_points.end(),

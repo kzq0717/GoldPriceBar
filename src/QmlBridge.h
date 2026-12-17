@@ -503,6 +503,7 @@ private:
     double m_predHigh = 0.0;
     double m_predLow = 0.0;
     qint64 m_appStartTimeMs = 0;
+    qint64 m_lastSettleMs = 0;
 };
 
 #endif // QMLBRIDGE_H

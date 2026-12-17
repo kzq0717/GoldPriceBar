@@ -28,13 +28,30 @@ enum class MarketRegime {
     HighVolCrisis  // 高波剧烈波动态
 };
 
+inline bool isDomesticGoldSource(const std::string& source) {
+    if (source.empty()) return true;
+    std::string s = source;
+    for (char& ch : s) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    return !(s == "gj" || s == "xau" || s == "xauusd" || s == "london" || s.find("xau") != std::string::npos);
+}
+
 struct VolatilityEstimate {
     double harRvRange = 0.0;       // HAR-RV 预测全日振幅（价格单位）
-    double garmanKlassVol = 0.0;   // Garman-Klass 日波动率（价格单位）
+    double garmanKlassVol = 0.0;   // Yang-Zhang / Rogers-Satchell 日波动率（价格单位）
+    double ewmaVolRange = 0.0;     // RiskMetrics EWMA(λ=0.80) 波动率估计（价格单位）
     double intradayRv = 0.0;       // 日内已实现波动率外推振幅
     double regimeVolRatio = 1.0;   // 短波(5d) / 长波(22d) 比值
     double effectiveAtr = 0.0;     // 稳健有效波动基准
     bool valid = false;
+};
+
+struct ConformalScaleResult {
+    double symmetricScale = 1.0;   // 综合对称缩放系数 (0.78~1.45)
+    double highScale = 1.0;        // 上沿独立共形校准系数 (0.75~1.50)
+    double lowScale = 1.0;         // 下沿独立共形校准系数 (0.75~1.50)
+    int sampleCount = 0;           // 参与校准的独立样本数
 };
 
 struct KalmanTrendState {
@@ -90,6 +107,8 @@ struct DayRangeForecast {
 };
 
 struct ForecastContext {
+    std::string source = "zs";                       // 品种代码 (zs/ms/icbc/...=国内积存金, gj/xau=国际伦敦金)
+    bool isDomesticGold = true;                      // 显式区分国内积存金(CNY/g)与国际伦敦金(USD/oz)，杜绝 >1000 阈值误判
     double actHigh = 0.0;
     double actLow = 0.0;
     double dayFraction = 0.5;
@@ -97,11 +116,13 @@ struct ForecastContext {
     double prevClose = 0.0;
     std::vector<int> historicalPeakBucketCounts;     // 长度 48：历史日高点时段计数
     std::vector<double> historicalBucketVarWeights;  // 长度 48：历史分时段方差占比
-    std::vector<DailyBar> dailyBars;                 // 旧→新 日线 OHLC（用于 HAR-RV / GK）
+    std::vector<DailyBar> dailyBars;                 // 旧→新 日线 OHLC（用于 Yang-Zhang / HAR-RV）
     MultiDayTrend multiDayTrend;                     // 多日趋势与状态
-    double crossMarketLeadSignal = 0.0;              // 跨市场领先/内外盘溢价 Z-score (-3~+3)
+    double crossMarketLeadSignal = 0.0;              // 跨市场领先/内外盘相对收益 Z-score (-3~+3)
     double sentimentScore = 0.0;                     // 时间衰减净舆情得分 (-6~+6)
     double conformalScale = 1.0;                     // 自适应共形区间缩放系数 (0.78~1.45)
+    double conformalHighScale = 0.0;                 // 非对称上沿共形系数 (<=0 表示回退到 conformalScale)
+    double conformalLowScale = 0.0;                  // 非对称下沿共形系数 (<=0 表示回退到 conformalScale)
 };
 
 enum class PatternType {
@@ -149,6 +170,7 @@ struct PatternResult {
 };
 
 struct PatternConfig {
+    bool isDomesticGold = true;     // 显式区分国内积存金与国际伦敦金（避免金价破千后按 >1000 误判）
     double feeRate = 0.004;         // 预估卖出交易费率（默认 0.4% 浙商积存金，买入0费率；gj可为0）
     double highAlreadyInProb = 0.0; // 日内高点已确立概率 (0~1)
     double lowAlreadyInProb = 0.0;  // 日内低点已确立概率 (0~1)
@@ -206,6 +228,7 @@ struct ConfluenceDecision {
 };
 
 struct DecisionConfig {
+    bool isDomesticGold = true;               // 显式区分国内积存金与国际伦敦金
     double feeRate = 0.004;                   // 预估卖出手续费率（默认 0.4% 浙商积存金，买入0费率）
     double currentPrice = 0.0;                // 当前实时价
     double atr = 0.0;                         // 真实波幅均值
@@ -243,19 +266,33 @@ public:
     static MultiDayTrend multiDayTrendFromBars(const std::vector<DailyBar>& bars);
 
     /** 二维局部线性趋势卡尔曼滤波（抑制微结构毛刺，提取平滑瞬时速度） */
-    static KalmanTrendState kalmanTrend(const std::vector<IntradayPoint>& points, double atr = 0.0);
+    static KalmanTrendState kalmanTrend(const std::vector<IntradayPoint>& points,
+                                        double atr = 0.0,
+                                        bool isDomesticGold = true);
 
-    /** HAR-RV + Garman-Klass 波动率与预测日振幅估计 */
+    /** HAR-RV + Yang-Zhang/Rogers-Satchell + EWMA 波动率与预测日振幅估计 */
     static VolatilityEstimate estimateVolatility(const std::vector<DailyBar>& bars,
                                                  const std::vector<IntradayPoint>& intradayPoints,
-                                                 double fallbackAtr = 0.0);
+                                                 double fallbackAtr = 0.0,
+                                                 bool isDomesticGold = true);
 
-    /** 在线自适应共形区间校准因子 */
+    /** 在线自适应共形区间校准因子（对称兼容接口） */
     static double computeConformalScale(const std::vector<double>& recentPredHighs,
                                         const std::vector<double>& recentPredLows,
                                         const std::vector<double>& recentActHighs,
                                         const std::vector<double>& recentActLows,
                                         double targetCoverage = 0.80);
+
+    /** 非对称在线共形校准（分别校准上沿/下沿覆盖率，适应趋势市偏态） */
+    static ConformalScaleResult computeAsymmetricConformalScale(
+        const std::vector<double>& recentPredHighs,
+        const std::vector<double>& recentPredLows,
+        const std::vector<double>& recentActHighs,
+        const std::vector<double>& recentActLows,
+        double targetCoverage = 0.80);
+
+    /** 漂移布朗运动运行极大值解析分位数（Bachelier-Lévy 反射公式，供上/下沿剩余极值投影） */
+    static double driftedBrownianMaxQuantile(double muRem, double sigmaRem, double targetProb);
 
     /** 按时间桶重采样分时序列（消除采样率漂移对形态几何尺度的影响） */
     static std::vector<IntradayPoint> resamplePoints(const std::vector<IntradayPoint>& points,

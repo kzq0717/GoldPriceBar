@@ -10,6 +10,7 @@
 
 struct ForecastResult {
     bool valid = false;
+    QString source;                  // 所属品种代码 (zs/ms/gj...)，防止切换数据源后跨量纲误融合
     double predHigh = 0.0;
     double predLow = 0.0;
     QString predHighTimeWindow;
@@ -51,6 +52,7 @@ public:
 
     void requestForecast(const QString& source = QString(), bool forceOnline = false);
     void cancelPending();
+    void resetForSourceSwitch();
 
     ForecastResult lastForecast() const { return m_lastResult; }
     bool hasValidForecast() const { return m_lastResult.valid; }

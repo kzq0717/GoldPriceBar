@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""GoldPriceBarLite 量化回测与分布校准流水线 (Walk-Forward + HAR-RV + 共形分位数 + 跨市场领先信号)。
+"""GoldPriceBarLite 量化回测与分布校准流水线 (Walk-Forward + Yang-Zhang/HAR-RV/EWMA + Bachelier-Levy + 非对称共形 + 跨市场领先信号)。
 
 功能：
 1. 读取 gold_extremes.db 中的 daily_bars / intraday_samples / secondary_quotes / forecast_logs；
-2. 对 daily_bars 执行严格时间序列滚动 Walk-Forward 回测，对比：
+2. 对 daily_bars 执行严格无前视偏差 (zero look-ahead) 的滚动 Walk-Forward 回测，对比：
    - 基准模型：静态 10 日 ATR 区间
-   - 升级模型：HAR-RV + Garman-Klass 波动率 + Kaufman ER 状态识别 + 在线共形分位数校准
+   - 升级模型：Yang-Zhang/Rogers-Satchell + HAR-RV + EWMA 波动率 + Bachelier-Levy 漂移布朗最大极值分位数 + 非对称在线共形校准
    - 可选 LightGBM：传入 --train-lgbm 且本机已安装 numpy/lightgbm 时，执行滚动 Quantile (0.10/0.90) 训练对比
-3. 提取 48 桶半小时分时波动率曲线与国内/伦敦金跨市场领先 Z-score；
-4. 审计 forecast_logs 历史已结算预测的 命中率 / PICP 覆盖率 / Winkler 区间评分 / MAE。
+3. 提取 48 桶半小时分时波动率曲线（单步收益率缩尾防异常毛刺）与国内/伦敦金 FX 无关对数收益率差领先 Z-score；
+4. 审计 forecast_logs 历史已结算预测的 原始明细 + 按交易日聚合 (1日=1样本) PICP 覆盖率 / Winkler 评分 / MAE。
 
 用法：
   python scripts/backtest_and_train.py --source zs
@@ -86,21 +86,85 @@ def is_hit(pred: float, actual: float) -> bool:
     return abs(pred - actual) <= tol
 
 
-def garman_klass_range(o: float, h: float, l: float, c: float, prev_c: float | None) -> tuple[float, float]:
+def normal_cdf(x: float) -> float:
+    return 0.5 * math.erfc(-x / math.sqrt(2.0))
+
+
+def drifted_brownian_max_quantile(mu_rem: float, sigma_rem: float, target_prob: float) -> float:
+    """精确溢出安全 Bachelier-Levy 漂移布朗运动运行最大值分位数: P(sup_{0<=s<=1} (mu*s + sigma*W_s) <= y) = target_prob."""
+    if sigma_rem <= 1e-9 or not math.isfinite(sigma_rem):
+        return max(0.0, mu_rem)
+    p = max(0.50, min(0.995, target_prob))
+
+    def cdf(y: float) -> float:
+        if y <= 0.0:
+            return 0.0
+        z1 = (y - mu_rem) / sigma_rem
+        z2 = (-y - mu_rem) / sigma_rem
+        t1 = normal_cdf(z1)
+        u = -z2 / math.sqrt(2.0)
+        if u > 6.0:
+            # 渐近恒等式: exp(2*mu*y/sig^2)*Phi(z2) = 0.5*exp(-z1^2/2)*erfcx(u)
+            erfcx_u = (1.0 / (math.sqrt(math.pi) * u)) * (1.0 - 0.5 / (u * u))
+            t2 = 0.5 * math.exp(-0.5 * z1 * z1) * erfcx_u
+        else:
+            expo = (2.0 * mu_rem * y) / (sigma_rem * sigma_rem)
+            if expo > 700.0:
+                t2 = 0.0
+            else:
+                t2 = math.exp(expo) * normal_cdf(z2)
+        return max(0.0, min(1.0, t1 - t2))
+
+    lo = 0.0
+    hi = max(0.0, mu_rem) + 6.0 * sigma_rem
+    while cdf(hi) < p and hi < max(0.0, mu_rem) + 40.0 * sigma_rem:
+        hi *= 1.5
+    for _ in range(44):
+        mid = 0.5 * (lo + hi)
+        if cdf(mid) < p:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def yang_zhang_bar_range(o: float, h: float, l: float, c: float, prev_c: float | None) -> tuple[float, float]:
+    """Yang-Zhang / Rogers-Satchell 漂移无关波动率 + close-only 日线 Close-to-Close 兜底."""
     tr = max(0.0, h - l)
     jump_var = 0.0
+    cc_var = 0.0
     if prev_c and prev_c > 0.0:
         tr = max(tr, abs(h - prev_c), abs(l - prev_c))
         if o > 0.0:
             lg = math.log(o / prev_c)
             jump_var = lg * lg
-    gk_var = 0.0
-    if h > l and o > 0.0 and c > 0.0:
-        hl = math.log(h / l)
+        if c > 0.0:
+            lc = math.log(c / prev_c)
+            cc_var = lc * lc
+
+    rs_var = 0.0
+    has_ohlc_spread = (h > l * 1.00005) and (o > 0.0) and (c > 0.0)
+    if has_ohlc_spread:
+        u = math.log(h / o)
+        d = math.log(l / o)
         co = math.log(c / o)
+        # Rogers-Satchell: E[u(u-co) + d(d-co)] = sigma^2 (漂移无关)
+        rs_var = max(0.0, u * (u - co) + d * (d - co))
+        # Garman-Klass 交叉稳健项
+        hl = math.log(h / l)
         gk_var = max(0.0, 0.5 * hl * hl - (2.0 * math.log(2.0) - 1.0) * co * co)
-    gk_range = 1.5958 * c * math.sqrt(gk_var + 0.5 * jump_var) if c > 0.0 else tr
-    blended = 0.55 * tr + 0.45 * gk_range if gk_range > 0.0 else tr
+        intraday_var = 0.60 * rs_var + 0.40 * gk_var
+        total_var = intraday_var + 0.50 * jump_var
+    else:
+        # 针对 close-only 补录日线 (O=H=L=C)，用 Close-to-Close 对数收益方差兜底，不再退化为 0
+        total_var = cc_var
+
+    # 离散 48 桶等价日振幅换算因子 1.48（与 C++ goldsdk 保持一致）
+    yz_range = 1.48 * c * math.sqrt(max(0.0, total_var)) if c > 0.0 else tr
+    if tr > 1e-9 and yz_range > 1e-9:
+        blended = 0.45 * tr + 0.55 * yz_range
+    else:
+        blended = max(tr, yz_range)
     return tr, blended
 
 
@@ -137,28 +201,50 @@ def kaufman_er(closes: list[float], window: int = 10) -> float:
     return min(1.0, net / path) if path > 1e-12 else 0.0
 
 
-def conformal_scale(
+def asymmetric_conformal_scale(
     pred_highs: list[float],
     pred_lows: list[float],
     act_highs: list[float],
     act_lows: list[float],
     target_cov: float = 0.80,
-) -> float:
-    ratios: list[float] = []
+) -> tuple[float, float, float]:
+    """非对称在线共形校准，返回 (symmetric_scale, high_scale, low_scale)."""
+    sym_ratios: list[float] = []
+    hi_ratios: list[float] = []
+    lo_ratios: list[float] = []
     for ph, pl, ah, al in zip(pred_highs, pred_lows, act_highs, act_lows):
         if ph <= pl or ah < al:
             continue
         half = max(0.10, 0.5 * (ph - pl))
         mid = 0.5 * (ph + pl)
-        req = max(ah - mid, mid - al)
-        ratios.append(max(0.5, min(2.2, req / half)))
-    if len(ratios) < 5:
-        return 1.0
-    ratios.sort()
-    idx = min(len(ratios) - 1, max(0, math.ceil(target_cov * len(ratios)) - 1))
-    emp_q = ratios[idx]
-    alpha = min(1.0, len(ratios) / 20.0)
-    return max(0.78, min(1.45, 1.0 + alpha * (emp_q - 1.0)))
+        req_hi = max(0.0, ah - mid) / half
+        req_lo = max(0.0, mid - al) / half
+        req_sym = max(req_hi, req_lo)
+        sym_ratios.append(max(0.50, min(2.20, req_sym)))
+        hi_ratios.append(max(0.50, min(2.20, req_hi)))
+        lo_ratios.append(max(0.50, min(2.20, req_lo)))
+
+    n = len(sym_ratios)
+    if n < 5:
+        return 1.0, 1.0, 1.0
+
+    def finite_quantile(vals: list[float], q: float) -> float:
+        s = sorted(vals)
+        # 有限样本共形修正: ceil((n + 1) * q) / n
+        idx = min(len(s) - 1, max(0, math.ceil((len(s) + 1) * q) - 1))
+        return s[idx]
+
+    # 双边联合覆盖率 target_cov -> 单边目标覆盖率 sqrt(target_cov) (约 0.894 对应 80%)
+    one_sided_q = max(0.65, min(0.96, 1.0 - 0.5 * (1.0 - target_cov)))
+    alpha = min(1.0, n / 18.0)
+
+    def shrink(raw_q: float) -> float:
+        return max(0.75, min(1.50, 1.0 + alpha * (raw_q - 1.0)))
+
+    sym_s = shrink(finite_quantile(sym_ratios, target_cov))
+    hi_s = shrink(finite_quantile(hi_ratios, one_sided_q))
+    lo_s = shrink(finite_quantile(lo_ratios, one_sided_q))
+    return sym_s, hi_s, lo_s
 
 
 def run_walk_forward(
@@ -173,6 +259,8 @@ def run_walk_forward(
     trs: list[float] = []
     har_inputs: list[float] = []
     closes: list[float] = []
+    ewma_var: float | None = None
+    ewma_lambda = 0.80
 
     rec_ph: list[float] = []
     rec_pl: list[float] = []
@@ -197,15 +285,19 @@ def run_walk_forward(
     lgbm_targets_l: list[float] = []
 
     eval_count = 0
+    one_sided_prob = max(0.70, min(0.96, 1.0 - 0.5 * (1.0 - target_coverage)))
     for i, (_dt, o, h, l, c) in enumerate(bars):
         prev_c = closes[-1] if closes else None
-        tr, blended = garman_klass_range(o, h, l, c, prev_c)
+        tr, blended = yang_zhang_bar_range(o, h, l, c, prev_c)
 
         if i >= 25 and prev_c and prev_c > 0.0:
             rv1 = har_inputs[-1]
             rv5 = sum(har_inputs[-5:]) / 5.0
             rv22 = sum(har_inputs[-22:]) / 22.0
-            har_range = 0.25 * rv1 + 0.45 * rv5 + 0.30 * rv22
+            har_range = 0.28 * rv1 + 0.47 * rv5 + 0.25 * rv22
+            ewma_range = math.sqrt(ewma_var) if (ewma_var is not None and ewma_var > 0.0) else har_range
+            # 融合 HAR-RV 长期记忆与 EWMA 突变响应
+            pred_range = 0.65 * har_range + 0.35 * ewma_range
 
             atr10 = sum(trs[-10:]) / 10.0
             er10 = kaufman_er(closes, 10)
@@ -213,23 +305,22 @@ def run_walk_forward(
 
             ma5 = sum(closes[-5:]) / 5.0
             ma20 = sum(closes[-20:]) / 20.0
-            drift = 0.0
-            if ma5 > ma20:
-                drift += 0.06
-            else:
-                drift -= 0.06
+            # 日内预期漂移 mu（受趋势效率比 ER 调制，避免震荡期过度偏移）
+            sigma_est = max(0.15, pred_range / 1.48)
+            drift_dir = 0.14 if ma5 > ma20 else -0.14
             if er10 < 0.25:
-                drift *= 0.45
+                drift_dir *= 0.40
+            mu_day = drift_dir * sigma_est
 
-            c_scale = conformal_scale(rec_ph[-30:], rec_pl[-30:], rec_ah[-30:], rec_al[-30:], target_coverage)
-            sigma_est = max(0.2, har_range / 1.52)
-            q_half = 1.38 * sigma_est * c_scale
+            _sym_s, hi_scale, lo_scale = asymmetric_conformal_scale(
+                rec_ph[-30:], rec_pl[-30:], rec_ah[-30:], rec_al[-30:], target_coverage
+            )
+            q_up = drifted_brownian_max_quantile(mu_day, sigma_est, one_sided_prob) * hi_scale
+            q_dn = drifted_brownian_max_quantile(-mu_day, sigma_est, one_sided_prob) * lo_scale
 
             anchor = o if o > 0.0 else prev_c
-            up_ratio = max(0.35, min(0.65, 0.50 + drift))
-            down_ratio = 1.0 - up_ratio
-            m_high = anchor + q_half * (2.0 * up_ratio)
-            m_low = anchor - q_half * (2.0 * down_ratio)
+            m_high = anchor + q_up
+            m_low = anchor - q_dn
 
             n_high = anchor + atr10 * 0.55
             n_low = anchor - atr10 * 0.55
@@ -250,11 +341,13 @@ def run_walk_forward(
             naive_hits += int(is_hit(n_high, h)) + int(is_hit(n_low, l))
             eval_count += 1
 
-            # Fee-aware swing filter check: enter at anchor if upside/risk covers 0.4% sell fee + RRR >= 1.4
+            # 严格无前视偏差 (zero look-ahead)：仅用开盘已知的 anchor / m_high 估算卖出手续费，严禁使用未来收盘价 c 做入场过滤
             exp_gain = m_high - anchor
             exp_risk = max(0.10, anchor - m_low)
-            net_gain = exp_gain - c * fee_rate
-            if er10 >= 0.30 and rsi14 < 68.0 and net_gain >= 1.2 and (net_gain / exp_risk) >= 1.4:
+            est_sell_fee = m_high * fee_rate
+            net_gain = exp_gain - est_sell_fee
+            min_net_gain = max(1.2, anchor * 0.0015)
+            if er10 >= 0.30 and rsi14 < 68.0 and net_gain >= min_net_gain and (net_gain / exp_risk) >= 1.4:
                 trade_signals += 1
                 trade_net_pnl += (c - anchor) - c * fee_rate
 
@@ -263,17 +356,22 @@ def run_walk_forward(
             rec_ah.append(h)
             rec_al.append(l)
 
-            lgbm_features.append([rv1, rv5, rv22, atr10, er10, rsi14, (closes[-1] / ma20 - 1.0) if ma20 > 0 else 0.0])
+            lgbm_features.append(
+                [rv1, rv5, rv22, ewma_range, atr10, er10, rsi14, (closes[-1] / ma20 - 1.0) if ma20 > 0 else 0.0]
+            )
             lgbm_targets_h.append(h - anchor)
             lgbm_targets_l.append(l - anchor)
 
         trs.append(tr)
         har_inputs.append(blended)
+        if blended > 0.0:
+            sq = blended * blended
+            ewma_var = sq if ewma_var is None else (ewma_lambda * ewma_var + (1.0 - ewma_lambda) * sq)
         closes.append(c)
 
     out: dict[str, Any] = {
         "evaluated_days": eval_count,
-        "har_conformal": {
+        "har_ewma_bachelier_conformal": {
             "picp_pct": round(100.0 * model_cov / eval_count, 2),
             "winkler_score": round(model_winkler / eval_count, 3),
             "hit_rate_pct": round(100.0 * model_hits / (2 * eval_count), 2),
@@ -303,8 +401,20 @@ def run_walk_forward(
                 yh = np.asarray(lgbm_targets_h, dtype=float)
                 yl = np.asarray(lgbm_targets_l, dtype=float)
                 split = max(40, int(len(X) * 0.65))
-                q_lo_model = lgb.LGBMRegressor(objective="quantile", alpha=(1.0 - target_coverage) * 0.5, n_estimators=80, learning_rate=0.05, verbose=-1)
-                q_hi_model = lgb.LGBMRegressor(objective="quantile", alpha=1.0 - (1.0 - target_coverage) * 0.5, n_estimators=80, learning_rate=0.05, verbose=-1)
+                q_lo_model = lgb.LGBMRegressor(
+                    objective="quantile",
+                    alpha=(1.0 - target_coverage) * 0.5,
+                    n_estimators=80,
+                    learning_rate=0.05,
+                    verbose=-1,
+                )
+                q_hi_model = lgb.LGBMRegressor(
+                    objective="quantile",
+                    alpha=1.0 - (1.0 - target_coverage) * 0.5,
+                    n_estimators=80,
+                    learning_rate=0.05,
+                    verbose=-1,
+                )
                 q_lo_model.fit(X[:split], yl[:split])
                 q_hi_model.fit(X[:split], yh[:split])
                 pred_lo = q_lo_model.predict(X[split:])
@@ -314,7 +424,9 @@ def run_walk_forward(
                 for pl_off, ph_off, al_off, ah_off in zip(pred_lo, pred_hi, yl[split:], yh[split:]):
                     if ah_off <= ph_off and al_off >= pl_off:
                         cov += 1
-                    wink += winkler_score(float(pl_off), float(ph_off), float(ah_off), float(al_off), alpha=1.0 - target_coverage)
+                    wink += winkler_score(
+                        float(pl_off), float(ph_off), float(ah_off), float(al_off), alpha=1.0 - target_coverage
+                    )
                 n_test = len(X) - split
                 out["lgbm_quantile_oos"] = {
                     "oos_days": n_test,
@@ -324,7 +436,7 @@ def run_walk_forward(
             else:
                 out["lgbm_quantile_oos"] = {"skipped": f"样本 {len(lgbm_features)} < 80，暂跳过 GBDT"}
         except ImportError:
-            out["lgbm_quantile_oos"] = {"skipped": "未安装 lightgbm/numpy，已自动使用纯标准库 HAR-RV + 共形引擎"}
+            out["lgbm_quantile_oos"] = {"skipped": "未安装 lightgbm/numpy，已自动使用纯标准库 Yang-Zhang/HAR-RV/EWMA + Bachelier-Levy + 非对称共形引擎"}
 
     return out
 
@@ -346,31 +458,33 @@ def analyze_intraday_profile(conn: sqlite3.Connection, source: str) -> dict[str,
         days.add(day)
         if px is None or px <= 0.0:
             continue
+        px_f = float(px)
         if day == prev_day and prev_px > 0.0 and mk and len(mk) >= 5:
             try:
                 hh, mm = int(mk[:2]), int(mk[3:5])
                 b = max(0, min(47, (hh * 60 + mm) // 30))
-                d = px - prev_px
-                bucket_sq[b] += d * d
+                # 单步对数收益率缩尾至 [-4%, +4%]，防止异常毛刺或停盘补录污染分时波动权重
+                ret = max(-0.04, min(0.04, math.log(px_f / prev_px)))
+                bucket_sq[b] += ret * ret
                 bucket_cnt[b] += 1
             except ValueError:
                 pass
         prev_day = day
-        prev_px = float(px)
+        prev_px = px_f
 
-    per_min_var = [(bucket_sq[i] / bucket_cnt[i]) if bucket_cnt[i] >= 3 else 0.0 for i in range(48)]
-    total = sum(per_min_var)
+    per_step_var = [(bucket_sq[i] / bucket_cnt[i]) if bucket_cnt[i] >= 3 else 0.0 for i in range(48)]
+    total = sum(per_step_var)
     if total <= 0.0:
         return {"days": len(days), "top_30min_buckets": []}
     ranked = sorted(
         [
             (
                 f"{(i * 30) // 60:02d}:{(i * 30) % 60:02d}-{((i + 1) * 30) // 60:02d}:{((i + 1) * 30) % 60:02d}",
-                round(100.0 * per_min_var[i] / total, 2),
+                round(100.0 * per_step_var[i] / total, 2),
                 bucket_cnt[i],
             )
             for i in range(48)
-            if per_min_var[i] > 0.0
+            if per_step_var[i] > 0.0
         ],
         key=lambda x: x[1],
         reverse=True,
@@ -379,34 +493,44 @@ def analyze_intraday_profile(conn: sqlite3.Connection, source: str) -> dict[str,
 
 
 def analyze_cross_market_lead(conn: sqlite3.Connection, source: str) -> dict[str, Any]:
+    expected_sec = "zs" if source.lower() in ("gj", "xau") else "gj"
     rows = conn.execute(
-        "SELECT ts, ratio FROM secondary_quotes WHERE primary_source = ? AND ratio > 0 ORDER BY ts DESC LIMIT 60",
-        (source,),
+        """SELECT ts, primary_price, secondary_price
+           FROM secondary_quotes
+           WHERE primary_source = ? AND secondary_source = ?
+             AND primary_price > 0 AND secondary_price > 0
+           ORDER BY ts DESC LIMIT 80""",
+        (source, expected_sec),
     ).fetchall()
-    if len(rows) < 10:
-        return {"samples": len(rows), "latest_z": None}
-    ratios = [float(r[1]) for r in rows]
-    mean_r = statistics.fmean(ratios)
-    stdev_r = statistics.pstdev(ratios)
-    z = (ratios[0] - mean_r) / stdev_r if stdev_r > 1e-9 else 0.0
+    if len(rows) < 12:
+        return {"samples": len(rows), "expected_secondary": expected_sec, "latest_lead_z": None}
+    # 按时间升序，计算 FX 无关的 5 步对数收益率差 (secondary_ret - primary_ret)
+    rows.reverse()
+    p_px = [float(r[1]) for r in rows]
+    s_px = [float(r[2]) for r in rows]
+    step = 5
+    spreads: list[float] = []
+    for i in range(step, len(rows)):
+        r_p = math.log(p_px[i] / p_px[i - step])
+        r_s = math.log(s_px[i] / s_px[i - step])
+        spreads.append(max(-0.04, min(0.04, r_s - r_p)))
+    if len(spreads) < 6:
+        return {"samples": len(rows), "expected_secondary": expected_sec, "latest_lead_z": None}
+    mean_sp = statistics.fmean(spreads)
+    stdev_sp = max(0.0004, statistics.pstdev(spreads))  # 4bp 波动地板，防平稳期除零放大噪声
+    z = max(-3.0, min(3.0, (spreads[-1] - mean_sp) / stdev_sp))
     return {
-        "samples": len(ratios),
-        "latest_ratio": round(ratios[0], 4),
-        "mean_ratio": round(mean_r, 4),
-        "latest_z": round(z, 3),
+        "samples": len(rows),
+        "expected_secondary": expected_sec,
+        "latest_5step_spread_bps": round(spreads[-1] * 10000.0, 2),
+        "mean_5step_spread_bps": round(mean_sp * 10000.0, 2),
+        "latest_lead_z": round(z, 3),
     }
 
 
-def audit_forecast_logs(conn: sqlite3.Connection, source: str) -> dict[str, Any]:
-    rows = conn.execute(
-        """SELECT pred_high, pred_low, actual_high, actual_low
-           FROM forecast_logs
-           WHERE settled = 1 AND source = ? AND actual_high > 0 AND actual_low > 0
-           ORDER BY made_at DESC LIMIT 200""",
-        (source,),
-    ).fetchall()
+def _summarize_forecast_rows(rows: list[tuple[float, float, float, float]]) -> dict[str, Any]:
     if not rows:
-        return {"settled_count": 0}
+        return {"count": 0}
     cov = 0
     hits = 0
     wink = 0.0
@@ -420,11 +544,45 @@ def audit_forecast_logs(conn: sqlite3.Connection, source: str) -> dict[str, Any]
         mae += 0.5 * (abs(ph - ah) + abs(pl - al))
     n = len(rows)
     return {
-        "settled_count": n,
+        "count": n,
         "picp_pct": round(100.0 * cov / n, 2),
         "hit_rate_pct": round(100.0 * hits / (2 * n), 2),
         "mean_winkler": round(wink / n, 3),
         "mae": round(mae / n, 3),
+    }
+
+
+def audit_forecast_logs(conn: sqlite3.Connection, source: str) -> dict[str, Any]:
+    raw_rows = conn.execute(
+        """SELECT pred_high, pred_low, actual_high, actual_low
+           FROM forecast_logs
+           WHERE settled = 1 AND source = ? AND actual_high > 0 AND actual_low > 0
+           ORDER BY made_at DESC LIMIT 200""",
+        (source,),
+    ).fetchall()
+    if not raw_rows:
+        return {"settled_count": 0}
+
+    # 按交易日聚合 (1 交易日 = 1 独立样本)，避免单日高频刷新导致覆盖率失真
+    daily_rows = conn.execute(
+        """SELECT AVG(pred_high), AVG(pred_low), MAX(actual_high), MIN(actual_low)
+           FROM forecast_logs
+           WHERE settled = 1 AND source = ? AND actual_high > 0 AND actual_low > 0
+           GROUP BY substr(made_at, 1, 10)
+           ORDER BY substr(made_at, 1, 10) DESC
+           LIMIT 60""",
+        (source,),
+    ).fetchall()
+
+    raw_summary = _summarize_forecast_rows([(float(a), float(b), float(c), float(d)) for a, b, c, d in raw_rows])
+    daily_summary = _summarize_forecast_rows([(float(a), float(b), float(c), float(d)) for a, b, c, d in daily_rows])
+    return {
+        "settled_count": raw_summary["count"],
+        "picp_pct": raw_summary["picp_pct"],
+        "hit_rate_pct": raw_summary["hit_rate_pct"],
+        "mean_winkler": raw_summary["mean_winkler"],
+        "mae": raw_summary["mae"],
+        "daily_aggregated": daily_summary,
     }
 
 
@@ -445,7 +603,7 @@ def main() -> int:
 
     fee_rate = args.fee_rate
     if fee_rate is None:
-        fee_rate = 0.0 if args.source in ("gj", "xau") else 0.004
+        fee_rate = 0.0 if args.source.lower() in ("gj", "xau") else 0.004
 
     conn = sqlite3.connect(str(db_path))
     try:

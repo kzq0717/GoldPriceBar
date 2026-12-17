@@ -260,6 +260,19 @@ void QmlBridge::onPriceUpdated(double price, double change, const QString &sourc
     m_changePct = (prev > 0.0) ? (change / prev * 100.0) : 0.0;
 
     updateExtremes();
+    // 定期用当日真实高低点结算历史预测日志，驱动在线共形校准闭环（QML 主界面路径）
+    {
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        if (m_lastSettleMs == 0 || (nowMs - m_lastSettleMs) >= 60000) {
+            double ah = 0.0, al = 0.0;
+            HistoryCache::instance().todayHigh(ah);
+            HistoryCache::instance().todayLow(al);
+            if (ah > 0.0 && al > 0.0) {
+                ExtremeDatabase::instance().settleForecasts(AppSettings::instance().dataSource(), ah, al);
+                m_lastSettleMs = nowMs;
+            }
+        }
+    }
     updateAlertIndicator(price);
     evaluateSmartAlerts(price);
     evaluatePremium(price);
@@ -697,11 +710,20 @@ QString QmlBridge::dataSource() const {
 }
 
 void QmlBridge::setDataSource(const QString &src) {
+    const QString prevSrc = AppSettings::instance().dataSource();
     AppSettings::instance().setDataSource(src);
     m_sourceName = PriceService::canonicalSourceName(src);
     m_secondaryCooldown.reset();
     m_cachedDecisionCtxSrc.clear();
     m_cachedAtrSrc.clear();
+    if (prevSrc != src) {
+        // 切换品种时清空内存极值缓存与预测阻尼缓存，严防不同品种价格串扰（如伦敦金 USD/oz 混入国内积存金 CNY/g）
+        HistoryCache::instance().clear();
+        ForecastService::instance().resetForSourceSwitch();
+        m_lastSettleMs = 0;
+        m_predHigh = 0.0;
+        m_predLow = 0.0;
+    }
     if (m_price > 0.0) {
         updatePnL(m_price);
     }
@@ -1374,8 +1396,9 @@ void QmlBridge::onSecondaryFinished(QNetworkReply *reply, const QString &sec) {
     }
 
     if (m_price > 0.0) {
+        const QString actualSec = (sec == QStringLiteral("backup")) ? QStringLiteral("gj") : sec;
         ExtremeDatabase::instance().insertSecondaryQuote(QDateTime::currentDateTime(),
-            AppSettings::instance().dataSource(), m_price, sec, price);
+            AppSettings::instance().dataSource(), m_price, actualSec, price);
         evaluatePremium(m_price);
     }
 }
@@ -1677,42 +1700,48 @@ void QmlBridge::evaluateDecision(double price) {
         m_cachedAtrSrc = src;
         m_cachedAtrMs = nowEvalMs;
     }
-
+    const bool isDomestic = goldsdk::isDomesticGoldSource(src.toStdString());
     const QTime nowT = QTime::currentTime();
     double dayFrac = 0.5;
-    if (src == QStringLiteral("gj") || src == QStringLiteral("xau")) {
+    if (!isDomestic) {
         dayFrac = nowT.msecsSinceStartOfDay() / (24.0 * 3600.0 * 1000.0);
     } else {
-        const int startM = 9 * 60;
-        const int endM = 23 * 60 + 30;
         const int nowM = nowT.hour() * 60 + nowT.minute();
-        if (nowM <= startM) dayFrac = 0.05;
-        else if (nowM >= endM) dayFrac = 0.95;
-        else dayFrac = static_cast<double>(nowM - startM) / static_cast<double>(endM - startM);
+        if (nowM <= 2 * 60 + 30) {
+            dayFrac = 0.90 + 0.09 * (static_cast<double>(nowM) / 150.0);
+        } else {
+            const int startM = 9 * 60;
+            const int endM = 23 * 60 + 30;
+            if (nowM <= startM) dayFrac = 0.02;
+            else if (nowM >= endM) dayFrac = 0.94;
+            else dayFrac = 0.02 + 0.90 * static_cast<double>(nowM - startM) / static_cast<double>(endM - startM);
+        }
     }
 
     double predHigh = 0.0, predLow = 0.0;
-    if (ForecastService::instance().hasValidForecast()) {
-        const auto res = ForecastService::instance().lastForecast();
+    const auto cachedFc = ForecastService::instance().lastForecast();
+    const bool forecastMatchesSource = cachedFc.valid && (cachedFc.source.isEmpty() || cachedFc.source == src);
+    if (forecastMatchesSource) {
+        const auto& res = cachedFc;
         predHigh = res.predHigh;
         predLow = res.predLow;
         m_predHighTimeWindow = res.predHighTimeWindow;
         m_predLowTimeWindow = res.predLowTimeWindow;
         m_predCatalyst = res.keyCatalyst;
         m_predDailyPath = res.scenario;
-    m_peakProbText = res.peakWindowProb > 0
-        ? tr("%1%").arg(res.peakWindowProb * 100.0, 0, 'f', 0)
-        : tr("—");
-    m_highInProbText = res.highAlreadyInProb > 0
-        ? tr("%1%").arg(res.highAlreadyInProb * 100.0, 0, 'f', 0)
-        : tr("—");
-    m_remainingUpsideText = res.remainingUpside > 0
-        ? QString::number(res.remainingUpside, 'f', 2)
-        : tr("—");
-    m_multiDayBiasText = res.multiDayBias.isEmpty() ? tr("—") : res.multiDayBias;
-    m_forecastConfidenceText = res.confidence > 0
-        ? tr("%1%").arg(res.confidence * 100.0, 0, 'f', 0)
-        : tr("—");
+        m_peakProbText = res.peakWindowProb > 0
+            ? tr("%1%").arg(res.peakWindowProb * 100.0, 0, 'f', 0)
+            : tr("—");
+        m_highInProbText = res.highAlreadyInProb > 0
+            ? tr("%1%").arg(res.highAlreadyInProb * 100.0, 0, 'f', 0)
+            : tr("—");
+        m_remainingUpsideText = res.remainingUpside > 0
+            ? QString::number(res.remainingUpside, 'f', 2)
+            : tr("—");
+        m_multiDayBiasText = res.multiDayBias.isEmpty() ? tr("—") : res.multiDayBias;
+        m_forecastConfidenceText = res.confidence > 0
+            ? tr("%1%").arg(res.confidence * 100.0, 0, 'f', 0)
+            : tr("—");
     } else {
         if (m_cachedDecisionCtxSrc != src
             || m_cachedDecisionCtxDate != todayDate
@@ -1720,6 +1749,8 @@ void QmlBridge::evaluateDecision(double price) {
             || (nowEvalMs - m_cachedDecisionCtxMs) >= 60000LL) {
             auto& db = ExtremeDatabase::instance();
             goldsdk::ForecastContext fctxCache;
+            fctxCache.source = src.toStdString();
+            fctxCache.isDomesticGold = isDomestic;
             fctxCache.atr = m_cachedDecisionAtr10;
             fctxCache.prevClose = db.previousClose(src);
             fctxCache.dailyBars = db.loadRecentDailyBars(45, src);
@@ -1730,7 +1761,10 @@ void QmlBridge::evaluateDecision(double price) {
             fctxCache.historicalBucketVarWeights = db.loadHistoricalBucketVarWeights(20, src);
             fctxCache.crossMarketLeadSignal = db.computeCrossMarketLeadSignal(src);
             fctxCache.sentimentScore = SentimentService::instance().recentMarketImpact(6).decayedScore;
-            fctxCache.conformalScale = db.computeAdaptiveConformalScale(src, 30);
+            const auto conf = db.computeAsymmetricConformalScale(src, 30);
+            fctxCache.conformalScale = conf.symmetricScale;
+            fctxCache.conformalHighScale = conf.highScale;
+            fctxCache.conformalLowScale = conf.lowScale;
             m_cachedDecisionCtx = std::move(fctxCache);
             m_cachedDecisionCtxSrc = src;
             m_cachedDecisionCtxDate = todayDate;
@@ -1824,12 +1858,13 @@ void QmlBridge::evaluateDecision(double price) {
         goldsdk::PatternResult realPat;
         if (pts.size() >= 12) {
             goldsdk::PatternConfig pcfg;
-            pcfg.feeRate = (src == QStringLiteral("gj") || src == QStringLiteral("xau")) ? 0.0 : AppSettings::instance().feeRate();
+            pcfg.isDomesticGold = isDomestic;
+            pcfg.feeRate = isDomestic ? AppSettings::instance().feeRate() : 0.0;
             pcfg.atr = m_cachedDecisionAtr10;
             pcfg.predHigh = predHigh;
             pcfg.predLow = predLow;
             const auto lastFc = ForecastService::instance().lastForecast();
-            if (lastFc.valid) {
+            if (lastFc.valid && (lastFc.source.isEmpty() || lastFc.source == src)) {
                 pcfg.highAlreadyInProb = lastFc.highAlreadyInProb;
                 pcfg.lowAlreadyInProb = lastFc.lowAlreadyInProb;
                 pcfg.multiDayBias = lastFc.multiDayBias == QStringLiteral("强多") ? goldsdk::TrendBias::StrongBull :
@@ -1841,12 +1876,13 @@ void QmlBridge::evaluateDecision(double price) {
         }
 
         const auto fcRes = ForecastService::instance().lastForecast();
-        const bool hasPattern = realPat.valid || (fcRes.valid && !fcRes.patternName.isEmpty());
-        const QString patName = realPat.valid ? QString::fromStdString(realPat.name) : fcRes.patternName;
-        const QString patBias = realPat.valid ? QString::fromStdString(realPat.bias) : fcRes.patternBias;
-        const QString patStrategy = realPat.valid ? QString::fromStdString(realPat.strategy) : fcRes.patternStrategy;
-        const double patTrailingStop = realPat.valid ? realPat.atrTrailingStop : fcRes.patternTrailingStop;
-        const double patRrr = realPat.valid ? realPat.rrr : fcRes.patternRrr;
+        const bool fcSameSource = fcRes.valid && (fcRes.source.isEmpty() || fcRes.source == src);
+        const bool hasPattern = realPat.valid || (fcSameSource && !fcRes.patternName.isEmpty());
+        const QString patName = realPat.valid ? QString::fromStdString(realPat.name) : (fcSameSource ? fcRes.patternName : QString());
+        const QString patBias = realPat.valid ? QString::fromStdString(realPat.bias) : (fcSameSource ? fcRes.patternBias : QString());
+        const QString patStrategy = realPat.valid ? QString::fromStdString(realPat.strategy) : (fcSameSource ? fcRes.patternStrategy : QString());
+        const double patTrailingStop = realPat.valid ? realPat.atrTrailingStop : (fcSameSource ? fcRes.patternTrailingStop : 0.0);
+        const double patRrr = realPat.valid ? realPat.rrr : (fcSameSource ? fcRes.patternRrr : 0.0);
 
         const bool patternIsBuy = hasPattern && (patBias == QStringLiteral("看多突破") || patBias == QStringLiteral("强烈看多"));
         const bool patternIsSell = hasPattern && (patBias == QStringLiteral("看空破位") || patBias == QStringLiteral("强烈看空"));
@@ -1858,8 +1894,8 @@ void QmlBridge::evaluateDecision(double price) {
         const bool isInProfit = (posGrams > 0.0 && posCost > 0.0 && price > breakEvenPrice + 0.15);
 
         const double rangeSoFar = qMax(0.05, actHigh - actLow);
-        const double curAtr = ExtremeDatabase::instance().computeAtr(10, src);
-        const double effAtr = curAtr > 0.1 ? curAtr : (price > 1000.0 ? 25.0 : 4.0);
+        const double curAtr = m_cachedDecisionAtr10;
+        const double effAtr = curAtr > 0.1 ? curAtr : (isDomestic ? qMax(2.0, price * 0.009) : qMax(15.0, price * 0.011));
 
         // 短线动量与转折点判定（按时间窗口回溯约 5~10 分钟，避免采样率波动影响）
         const int nPts = static_cast<int>(pts.size());
@@ -2153,13 +2189,14 @@ void QmlBridge::evaluateDecision(double price) {
         {
             auto& db = ExtremeDatabase::instance();
             goldsdk::DecisionConfig dcfg;
-            dcfg.feeRate = (src == QStringLiteral("gj") || src == QStringLiteral("xau")) ? 0.0 : AppSettings::instance().feeRate();
+            dcfg.isDomesticGold = isDomestic;
+            dcfg.feeRate = isDomestic ? AppSettings::instance().feeRate() : 0.0;
             dcfg.currentPrice = price;
             dcfg.atr = db.computeAtr(10, src);
             dcfg.predHigh = predHigh;
             dcfg.predLow = predLow;
             dcfg.hasForecast = (predHigh > predLow);
-            if (fcRes.valid) {
+            if (fcSameSource) {
                 dcfg.highAlreadyInProb = fcRes.highAlreadyInProb;
                 dcfg.lowAlreadyInProb = fcRes.lowAlreadyInProb;
             }

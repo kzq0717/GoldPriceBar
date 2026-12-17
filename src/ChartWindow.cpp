@@ -1807,28 +1807,32 @@ bool ChartWindow::computeDayRangeForecast(double& outPredHigh, double& outPredLo
     double actHigh = 0.0, actLow = 0.0;
     HistoryCache::instance().todayHigh(actHigh);
     HistoryCache::instance().todayLow(actLow);
+    const QString code = currentTypeCode();
+    const bool isDomestic = goldsdk::isDomesticGoldSource(code.toStdString());
     const QTime nowT = QTime::currentTime();
-    // 交易时段进度：积存金 09:00–23:30；伦敦金近似 0–24
+    // 交易时段进度：国内积存金含 00:00–02:30 夜市延续与 09:00–23:30 主时段；伦敦金 0–24
     double dayFrac = 0.0;
-    {
-        const QString code = currentTypeCode();
-        if (code == QStringLiteral("gj")) {
-            dayFrac = nowT.msecsSinceStartOfDay() / (24.0 * 3600.0 * 1000.0);
+    if (!isDomestic) {
+        dayFrac = nowT.msecsSinceStartOfDay() / (24.0 * 3600.0 * 1000.0);
+    } else {
+        const int nowM = nowT.hour() * 60 + nowT.minute();
+        if (nowM <= 2 * 60 + 30) {
+            dayFrac = 0.90 + 0.09 * (static_cast<double>(nowM) / 150.0);
         } else {
             const int startM = 9 * 60;
             const int endM = 23 * 60 + 30;
-            const int nowM = nowT.hour() * 60 + nowT.minute();
             if (nowM <= startM)
-                dayFrac = 0.0;
+                dayFrac = 0.02;
             else if (nowM >= endM)
-                dayFrac = 1.0;
+                dayFrac = 0.94;
             else
-                dayFrac = static_cast<double>(nowM - startM) / static_cast<double>(endM - startM);
+                dayFrac = 0.02 + 0.90 * static_cast<double>(nowM - startM) / static_cast<double>(endM - startM);
         }
     }
-    const QString code = currentTypeCode();
     auto& db = ExtremeDatabase::instance();
     goldsdk::ForecastContext fctx;
+    fctx.source = code.toStdString();
+    fctx.isDomesticGold = isDomestic;
     fctx.actHigh = actHigh;
     fctx.actLow = actLow;
     fctx.dayFraction = dayFrac;
@@ -1842,7 +1846,10 @@ bool ChartWindow::computeDayRangeForecast(double& outPredHigh, double& outPredLo
     fctx.historicalBucketVarWeights = db.loadHistoricalBucketVarWeights(20, code);
     fctx.crossMarketLeadSignal = db.computeCrossMarketLeadSignal(code);
     fctx.sentimentScore = SentimentService::instance().recentMarketImpact(6).decayedScore;
-    fctx.conformalScale = db.computeAdaptiveConformalScale(code, 30);
+    const auto conf = db.computeAsymmetricConformalScale(code, 30);
+    fctx.conformalScale = conf.symmetricScale;
+    fctx.conformalHighScale = conf.highScale;
+    fctx.conformalLowScale = conf.lowScale;
     const auto fr = goldsdk::ForecastEngine::dayRangeWithContext(pts, fctx);
     if (!fr.valid)
         return false;
@@ -2041,10 +2048,11 @@ void ChartWindow::updateSidePanelValues(double current, double predict,
     }
     goldsdk::PatternConfig pcfg;
     const QString code = currentTypeCode();
-    pcfg.feeRate = (code == QStringLiteral("gj") || code == QStringLiteral("xau")) ? 0.0 : AppSettings::instance().feeRate();
+    pcfg.isDomesticGold = goldsdk::isDomesticGoldSource(code.toStdString());
+    pcfg.feeRate = pcfg.isDomesticGold ? AppSettings::instance().feeRate() : 0.0;
     pcfg.atr = ExtremeDatabase::instance().computeAtr(10, code);
     const auto lastFc = ForecastService::instance().lastForecast();
-    if (lastFc.valid) {
+    if (lastFc.valid && (lastFc.source.isEmpty() || lastFc.source == code)) {
       pcfg.highAlreadyInProb = lastFc.highAlreadyInProb;
       pcfg.lowAlreadyInProb = lastFc.lowAlreadyInProb;
       pcfg.predHigh = lastFc.predHigh;
@@ -2225,9 +2233,10 @@ void ChartWindow::updateFeeDisplay(double currentPrice)
         pts.push_back(ip);
       }
       goldsdk::PatternConfig pcfg;
+      pcfg.isDomesticGold = goldsdk::isDomesticGoldSource(code.toStdString());
       pcfg.feeRate = isZs ? feeRate : 0.0;
       pcfg.atr = ExtremeDatabase::instance().computeAtr(10, code);
-      if (lastFc.valid) {
+      if (lastFc.valid && (lastFc.source.isEmpty() || lastFc.source == code)) {
         pcfg.highAlreadyInProb = lastFc.highAlreadyInProb;
         pcfg.lowAlreadyInProb = lastFc.lowAlreadyInProb;
         pcfg.predHigh = lastFc.predHigh;
@@ -2238,18 +2247,19 @@ void ChartWindow::updateFeeDisplay(double currentPrice)
     }
 
     // 0. 日内极值阻力/支撑一票协同：现价触及高点阻力区时，坚决禁止显示买入策略，必须协同展示分批卖出/止盈防守！
-    const double predH = lastFc.valid ? lastFc.predHigh : 0.0;
-    const double predL = lastFc.valid ? lastFc.predLow : 0.0;
+    const bool fcSameSource = lastFc.valid && (lastFc.source.isEmpty() || lastFc.source == code);
+    const double predH = fcSameSource ? lastFc.predHigh : 0.0;
+    const double predL = fcSameSource ? lastFc.predLow : 0.0;
     const auto sentiment = SentimentService::instance().recentMarketImpact();
-    const bool isMacroBear = lastFc.multiDayBias.contains(QStringLiteral("空"))
+    const bool isMacroBear = (fcSameSource && lastFc.multiDayBias.contains(QStringLiteral("空")))
                              || sentiment.bias == QStringLiteral("bearish");
-    const bool highAlreadyIn = lastFc.valid && (lastFc.highAlreadyInProb >= 0.70
+    const bool highAlreadyIn = fcSameSource && (lastFc.highAlreadyInProb >= 0.70
                                                 || lastFc.predHighTimeWindow.contains(QStringLiteral("已确立"))
                                                 || lastFc.predHighTimeWindow.contains(QStringLiteral("已现")));
     double actLow = 0.0;
     HistoryCache::instance().todayLow(actLow);
     const double curAtr = ExtremeDatabase::instance().computeAtr(10, code);
-    const double effAtr = curAtr > 0.1 ? curAtr : (currentPrice > 1000.0 ? 25.0 : 4.0);
+    const double effAtr = curAtr > 0.1 ? curAtr : (isZs ? qMax(2.0, currentPrice * 0.009) : qMax(15.0, currentPrice * 0.011));
     const double minReboundConfirm = qMax(0.10, effAtr * 0.10);
     const bool isStabilizedFromLow = (actLow > 0.0 && (currentPrice - actLow >= minReboundConfirm));
     const bool touchHigh = (predH > 0.0 && currentPrice >= predH * 0.9985);

@@ -29,6 +29,11 @@ struct ForecastLocalSnapshot {
 };
 
 namespace {
+bool isDomesticSourceQ(const QString& src) {
+    const QString s = src.trimmed().toLower();
+    return !(s == QStringLiteral("gj") || s == QStringLiteral("xau") || s == QStringLiteral("london"));
+}
+
 bool isWindowEstablished(const QString& win) {
     return win.contains(QStringLiteral("已确立"))
            || win.contains(QStringLiteral("已现"))
@@ -54,27 +59,36 @@ bool parseTimeWindowRange(const QString& win, QTime& outStart, QTime& outEnd) {
 }
 
 double computeDayFrac(const QString& src, const QTime& nowT) {
-    if (src == QStringLiteral("gj") || src == QStringLiteral("xau")) {
+    if (!isDomesticSourceQ(src)) {
         return nowT.msecsSinceStartOfDay() / (24.0 * 3600.0 * 1000.0);
+    }
+    const int nowM = nowT.hour() * 60 + nowT.minute();
+    // 国内积存金夜市延续 00:00 - 02:30 归属尾盘进度 (0.90 ~ 0.99)，不再误判为早盘开盘前 0.05
+    if (nowM <= 2 * 60 + 30) {
+        return 0.90 + 0.09 * (static_cast<double>(nowM) / 150.0);
     }
     const int startM = 9 * 60;
     const int endM = 23 * 60 + 30;
-    const int nowM = nowT.hour() * 60 + nowT.minute();
-    if (nowM <= startM) return 0.05;
-    if (nowM >= endM) return 0.95;
-    return static_cast<double>(nowM - startM) / static_cast<double>(endM - startM);
+    if (nowM <= startM) return 0.02;
+    if (nowM >= endM) return 0.94;
+    return 0.02 + 0.90 * static_cast<double>(nowM - startM) / static_cast<double>(endM - startM);
 }
 
 int eodHorizonSeconds(const QString& src, const QDateTime& now = QDateTime::currentDateTime()) {
-    const QTime endT = (src == QStringLiteral("gj") || src == QStringLiteral("xau"))
-                           ? QTime(23, 55, 0)
-                           : QTime(23, 35, 0);
+    const bool domestic = isDomesticSourceQ(src);
+    if (domestic && now.time() <= QTime(2, 30, 0)) {
+        const QDateTime nightEnd(now.date(), QTime(2, 35, 0));
+        return static_cast<int>(qBound(1800LL, now.secsTo(nightEnd), 10800LL));
+    }
+    const QTime endT = domestic ? QTime(23, 35, 0) : QTime(23, 55, 0);
     const QDateTime endDt(now.date(), endT);
     if (endDt <= now) {
-        return 3600;
+        // 晚于 23:35 时仍收敛到当日 23:59:00，避免 mature_at 跨日导致结算错位
+        const QDateTime dayTail(now.date(), QTime(23, 59, 0));
+        return static_cast<int>(qMax(60LL, now.secsTo(dayTail)));
     }
     const qint64 secs = now.secsTo(endDt);
-    return static_cast<int>(qBound(3600LL, secs, 50400LL));
+    return static_cast<int>(qBound(1800LL, secs, 54000LL));
 }
 
 goldsdk::ForecastContext buildForecastContext(const QString& src,
@@ -82,6 +96,8 @@ goldsdk::ForecastContext buildForecastContext(const QString& src,
                                               double actL,
                                               double dayFrac) {
     goldsdk::ForecastContext ctx;
+    ctx.source = src.toStdString();
+    ctx.isDomesticGold = isDomesticSourceQ(src);
     ctx.actHigh = actH;
     ctx.actLow = actL;
     ctx.dayFraction = dayFrac;
@@ -105,7 +121,10 @@ goldsdk::ForecastContext buildForecastContext(const QString& src,
     ctx.historicalBucketVarWeights = db.loadHistoricalBucketVarWeights(20, src);
     ctx.crossMarketLeadSignal = db.computeCrossMarketLeadSignal(src);
     ctx.sentimentScore = SentimentService::instance().recentMarketImpact(6).decayedScore;
-    ctx.conformalScale = db.computeAdaptiveConformalScale(src, 30);
+    const auto confRes = db.computeAsymmetricConformalScale(src, 30);
+    ctx.conformalScale = confRes.symmetricScale;
+    ctx.conformalHighScale = confRes.highScale;
+    ctx.conformalLowScale = confRes.lowScale;
     return ctx;
 }
 } // namespace
@@ -135,6 +154,13 @@ void ForecastService::cancelPending() {
         m_pendingReply->deleteLater();
         m_pendingReply.clear();
     }
+}
+
+void ForecastService::resetForSourceSwitch() {
+    cancelPending();
+    m_lastResult = ForecastResult{};
+    m_lastRequestMs = 0;
+    m_currentSource.clear();
 }
 
 void ForecastService::requestForecast(const QString& source, bool forceOnline) {
@@ -674,7 +700,7 @@ void ForecastService::parseLlmResponse(const QByteArray& raw) {
         return;
     }
 
-    // 保留模型给出的客观预测阻力位与支撑位基准，不随实际价格波动强制抹除原始预测
+    // 联合 HistoryCache 与当日分时样本获取最新真实今高/今低与现价
     double actH = 0.0, actL = 0.0;
     QDateTime actHTime, actLTime;
     HistoryCache::instance().todayHighPoint(actHTime, actH);
@@ -684,7 +710,11 @@ void ForecastService::parseLlmResponse(const QByteArray& raw) {
     std::vector<goldsdk::IntradayPoint> pts;
     pts.reserve(static_cast<size_t>(ptsSamples.size()));
     for (const auto& pt : ptsSamples) {
-        pts.push_back({pt.first.toMSecsSinceEpoch(), pt.second});
+        if (pt.second <= 0.0) continue;
+        goldsdk::IntradayPoint ip;
+        ip.epochMs = pt.first.toMSecsSinceEpoch();
+        ip.price = pt.second;
+        pts.push_back(ip);
         if (actH <= 0.0 || pt.second > actH) {
             actH = pt.second;
             actHTime = pt.first;
@@ -718,6 +748,7 @@ void ForecastService::parseLlmResponse(const QByteArray& raw) {
     const ForecastResult prevSnapshot = m_lastResult;
     ForecastResult nextRes;
     nextRes.valid = true;
+    nextRes.source = m_currentSource;
     nextRes.predHigh = predHigh;
     nextRes.predLow = predLow;
     nextRes.predHighTimeWindow = highTime.isEmpty() ? QStringLiteral("20:30 - 22:30 (美盘主浪)") : highTime;
@@ -728,7 +759,7 @@ void ForecastService::parseLlmResponse(const QByteArray& raw) {
     nextRes.brief = brief.isEmpty() ? scenario : brief;
     nextRes.confidence = conf;
 
-    // LLM 路径始终实时补充本地概率/多日（移除 peakWindowProb<=0 导致全天冻结不更新的缺陷）
+    // LLM 路径每次均实时重算本地概率与尾盘校准（修复原 peakWindowProb<=0 导致概率与校准永久僵死的缺陷）
     {
         const QTime nowT = QTime::currentTime();
         const double dayFrac = computeDayFrac(m_currentSource, nowT);
@@ -759,16 +790,18 @@ void ForecastService::parseLlmResponse(const QByteArray& raw) {
                                  .arg(fr.highAlreadyInProb, 0, 'f', 2)
                                  .arg(nextRes.predHigh, 0, 'f', 2)
                                  .arg(fr.predHigh, 0, 'f', 2));
-                nextRes.predHigh = fr.predHigh;
+                nextRes.predHigh = qMax(actH, fr.predHigh);
                 nextRes.predHighTimeWindow = snap.predHighTimeWindow;
             }
+            nextRes.remainingUpside = qMax(0.0, nextRes.predHigh - curPrice);
         }
 
         stabilizeAndEnsureConsistency(nextRes, actH, actL, actHTime, actLTime, curPrice, fctx.atr, fr.valid, fr.valid ? &snap : nullptr);
 
         // 形态识别
         goldsdk::PatternConfig pcfg;
-        pcfg.feeRate = (m_currentSource == QStringLiteral("gj") || m_currentSource == QStringLiteral("xau")) ? 0.0 : AppSettings::instance().feeRate();
+        pcfg.isDomesticGold = isDomesticSourceQ(m_currentSource);
+        pcfg.feeRate = pcfg.isDomesticGold ? AppSettings::instance().feeRate() : 0.0;
         pcfg.highAlreadyInProb = nextRes.highAlreadyInProb;
         pcfg.lowAlreadyInProb = nextRes.lowAlreadyInProb;
         pcfg.predHigh = nextRes.predHigh;
@@ -818,7 +851,7 @@ void ForecastService::parseLlmResponse(const QByteArray& raw) {
         ExtremeDatabase::instance().insertForecastLog(
             m_lastResult.timestamp, m_currentSource, m_lastResult.modeTag,
             m_lastResult.predHigh, m_lastResult.predLow,
-            actH > 0 ? (actH + actL) * 0.5 : m_lastResult.predHigh,
+            curPrice,
             m_lastResult.brief,
             m_lastResult.predHighTimeWindow,
             m_lastResult.predLowTimeWindow,
@@ -878,13 +911,14 @@ void ForecastService::fallbackLocal(const QString& source, const QString& tag) {
 
     const goldsdk::MultiDayTrend& trend = fctx.multiDayTrend;
 
-    // 若为大模型临时网络/解析异常，且当日 45 分钟内已有有效推演未被突破，保持原区间与时段不剧烈跳变
+    // 若为大模型临时网络/解析异常，且当日 45 分钟内已有同品种有效推演未被突破，保持原区间与时段不剧烈跳变
     const bool isTransientLlmError = tag.contains(QStringLiteral("异常"))
                                      || tag.contains(QStringLiteral("失败"))
                                      || tag.contains(QStringLiteral("无效"));
     const QDateTime nowDt = QDateTime::currentDateTime();
     if (isTransientLlmError
         && m_lastResult.valid
+        && (m_lastResult.source.isEmpty() || m_lastResult.source == src)
         && m_lastResult.timestamp.date() == QDate::currentDate()
         && m_lastResult.timestamp.secsTo(nowDt) <= 2700
         && (actH <= 0.0 || actH <= m_lastResult.predHigh + 0.10)
@@ -897,7 +931,8 @@ void ForecastService::fallbackLocal(const QString& source, const QString& tag) {
             m_lastResult.multiDayBias = QString::fromUtf8(trend.label());
         }
         goldsdk::PatternConfig pcfg;
-        pcfg.feeRate = (src == QStringLiteral("gj") || src == QStringLiteral("xau")) ? 0.0 : AppSettings::instance().feeRate();
+        pcfg.isDomesticGold = isDomesticSourceQ(src);
+        pcfg.feeRate = pcfg.isDomesticGold ? AppSettings::instance().feeRate() : 0.0;
         pcfg.highAlreadyInProb = m_lastResult.highAlreadyInProb;
         pcfg.lowAlreadyInProb = m_lastResult.lowAlreadyInProb;
         pcfg.predHigh = m_lastResult.predHigh;
@@ -929,6 +964,7 @@ void ForecastService::fallbackLocal(const QString& source, const QString& tag) {
     const ForecastResult prevSnapshot = m_lastResult;
     ForecastResult nextRes;
     nextRes.valid = true;
+    nextRes.source = src;
     nextRes.predHigh = fr.predHigh;
     nextRes.predLow = fr.predLow;
     nextRes.predHighTimeWindow = normalizeTo24HourTime(QString::fromStdString(fr.predHighTimeWindow));
@@ -995,7 +1031,8 @@ void ForecastService::fallbackLocal(const QString& source, const QString& tag) {
     stabilizeAndEnsureConsistency(nextRes, actH, actL, hTime, lTime, curPrice, atr, true, &snap);
 
     goldsdk::PatternConfig pcfg;
-    pcfg.feeRate = (src == QStringLiteral("gj") || src == QStringLiteral("xau")) ? 0.0 : AppSettings::instance().feeRate();
+    pcfg.isDomesticGold = isDomesticSourceQ(src);
+    pcfg.feeRate = pcfg.isDomesticGold ? AppSettings::instance().feeRate() : 0.0;
     pcfg.highAlreadyInProb = nextRes.highAlreadyInProb;
     pcfg.lowAlreadyInProb = nextRes.lowAlreadyInProb;
     pcfg.predHigh = nextRes.predHigh;
