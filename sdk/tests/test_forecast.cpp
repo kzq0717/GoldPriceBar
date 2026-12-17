@@ -223,6 +223,48 @@ int main() {
         CHECK(dec.action != DecisionAction::StrongBuy);
     }
 
+    // 7b. evaluateDecision fee-edge filter must NOT inflate target by 1.2 * ATR when ATR is large
+    {
+        const int64_t t0 = 1760000000000LL;
+        std::vector<IntradayPoint> flatPts;
+        for (int m = 0; m < 40; ++m) {
+            flatPts.push_back({t0 + static_cast<int64_t>(m) * 60000LL, 762.0 + 0.15 * std::sin(m * 0.4)});
+        }
+        DecisionConfig dcfg;
+        dcfg.feeRate = 0.004; // ~3.05 CNY/g sell fee
+        dcfg.currentPrice = 763.5;
+        dcfg.atr = 16.0;      // large recent ATR must not fabricate +19.2 upside
+        dcfg.predHigh = 765.0; // only +1.5 upside, negative net after 0.4% fee
+        dcfg.predLow = 758.5;
+        dcfg.hasForecast = true;
+        const auto dec = ForecastEngine::evaluateDecision(flatPts, dcfg);
+        CHECK(dec.valid);
+        CHECK(!dec.feeEdgeSatisfied);
+        CHECK(dec.netReward < 0.01);
+        CHECK(dec.action == DecisionAction::WaitAndWatch || dec.action == DecisionAction::SellOnRallies || dec.action == DecisionAction::StrongSell);
+    }
+
+    // 7c. Bearish pattern must NOT set a short-seller atrTrailingStop above current price
+    {
+        const int64_t t0 = 1760000000000LL;
+        std::vector<IntradayPoint> bearPts;
+        for (int m = 0; m < 50; ++m) {
+            double px = 770.0;
+            if (m < 15) px = 770.0 - 0.5 * m; // drop to 762.5
+            else if (m < 30) px = 762.5 + 0.25 * (m - 15); // bounce to 766.25
+            else px = 766.25 - 0.45 * (m - 30); // break down to 757.7
+            bearPts.push_back({t0 + static_cast<int64_t>(m) * 60000LL, px});
+        }
+        PatternConfig pcfg;
+        pcfg.atr = 12.0;
+        pcfg.feeRate = 0.004;
+        const auto pat = ForecastEngine::identifyPattern(bearPts, pcfg);
+        CHECK(pat.valid);
+        if (pat.bias == "看空破位" || pat.bias == "强烈看空") {
+            CHECK(pat.atrTrailingStop == 0.0);
+        }
+    }
+
     // 8. Synthetic Multi-Regime Walk-Forward Benchmark (PICP & Winkler Score)
     {
         std::mt19937 rng(42);

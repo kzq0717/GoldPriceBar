@@ -14,24 +14,27 @@ Window {
     visible: false
 
     property string contextTopic: ""
-    property string currentProvider: "gemini"
+    property string currentProvider: "deepseek"
     property string currentApiKey: ""
-    property string currentModel: "gemini-2.5-flash"
+    property string currentModel: "deepseek-chat"
     property string customEndpoint: ""
     property bool isGenerating: false
     property bool showConfigPanel: false
+    property bool isSyncingSettings: false
     property var chatMessages: []
 
-    property var aiChatProviders: [
-        { id: "deepseek", name: "DeepSeek (深度求索)" },
-        { id: "glm",      name: "智谱 GLM (BigModel)" },
-        { id: "qwen",     name: "通义千问 (Qwen)" },
-        { id: "moonshot", name: "月之暗面 (Kimi)" },
-        { id: "xai",      name: "xAI (Grok)" },
-        { id: "gemini",   name: "Google Gemini" },
-        { id: "openai",   name: "OpenAI (ChatGPT)" },
-        { id: "custom",   name: "自定义 / OpenAI 兼容" }
+    property var fallbackChatProviders: [
+        { id: "deepseek", name: "DeepSeek (深度求索)", placeholder: "sk-...", defaultEndpoint: "https://api.deepseek.com/chat/completions", defaultModels: ["deepseek-chat", "deepseek-reasoner"] },
+        { id: "glm",      name: "智谱 GLM (BigModel)", placeholder: "api_key.id", defaultEndpoint: "https://open.bigmodel.cn/api/paas/v4/chat/completions", defaultModels: ["glm-4-plus", "glm-4-flash", "glm-4-long", "glm-4v-plus", "glm-3-turbo"] },
+        { id: "qwen",     name: "通义千问 (Qwen/百炼)", placeholder: "sk-...", defaultEndpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions", defaultModels: ["qwen-max", "qwen-plus", "qwen-turbo", "qwen-long"] },
+        { id: "moonshot", name: "月之暗面 (Moonshot Kimi)", placeholder: "sk-...", defaultEndpoint: "https://api.moonshot.cn/v1/chat/completions", defaultModels: ["moonshot-v1-8k", "moonshot-v1-32k", "moonshot-v1-128k", "kimi-k2.5"] },
+        { id: "nvidia",   name: "NVIDIA NIM (Kimi 3 等)", placeholder: "nvapi-...", defaultEndpoint: "https://integrate.api.nvidia.com/v1/chat/completions", defaultModels: ["moonshotai/kimi-k3.1-pro", "moonshotai/kimi-k2.5", "deepseek-ai/deepseek-r1", "qwen/qwen3-235b-a22b"] },
+        { id: "xai",      name: "xAI (Grok)", placeholder: "xai-...", defaultEndpoint: "https://api.x.ai/v1/chat/completions", defaultModels: ["grok-2-latest", "grok-2", "grok-beta", "grok-vision-beta"] },
+        { id: "gemini",   name: "Google Gemini", placeholder: "AIzaSy...", defaultEndpoint: "https://generativelanguage.googleapis.com", defaultModels: ["gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-pro-latest"] },
+        { id: "openai",   name: "OpenAI (ChatGPT)", placeholder: "sk-...", defaultEndpoint: "https://api.openai.com/v1/chat/completions", defaultModels: ["gpt-4o", "gpt-4o-mini", "o1", "o1-mini", "gpt-4-turbo"] },
+        { id: "custom",   name: "自定义 (OpenAI 兼容端点)", placeholder: "sk-... / nvapi-...", defaultEndpoint: "", defaultModels: ["moonshotai/kimi-k3.1-pro", "deepseek-chat", "glm-4-flash", "gpt-4o-mini"] }
     ]
+    property var aiChatProviders: (typeof bridge !== "undefined" && bridge && bridge.aiProviderOptions) ? bridge.aiProviderOptions() : fallbackChatProviders
 
     function getChatProvIdx(p) {
         if (!p) return 0;
@@ -43,65 +46,21 @@ Window {
         return 0;
     }
 
+    function getChatProviderSpec(p) {
+        return aiChatProviders[getChatProvIdx(p)] || aiChatProviders[0];
+    }
+
     function defaultAiModels(provider) {
-        var p = provider ? provider.toLowerCase().trim() : "deepseek";
-        if (p === "zhipu") p = "glm";
-        if (p === "deepseek") {
-            return [
-                "deepseek-chat",
-                "deepseek-reasoner"
-            ];
-        } else if (p === "glm") {
-            return [
-                "glm-4-plus",
-                "glm-4-flash",
-                "glm-4-long",
-                "glm-4v-plus",
-                "glm-3-turbo"
-            ];
-        } else if (p === "qwen") {
-            return [
-                "qwen-max",
-                "qwen-plus",
-                "qwen-turbo",
-                "qwen-long"
-            ];
-        } else if (p === "moonshot") {
-            return [
-                "moonshot-v1-8k",
-                "moonshot-v1-32k",
-                "moonshot-v1-128k"
-            ];
-        } else if (p === "gemini") {
-            return [
-                "gemini-flash-latest",
-                "gemini-2.5-flash-lite",
-                "gemini-2.0-flash",
-                "gemini-pro-latest",
-                "gemini-1.5-flash"
-            ];
-        } else if (p === "xai") {
-            return [
-                "grok-2-latest",
-                "grok-2",
-                "grok-beta",
-                "grok-vision-beta"
-            ];
-        } else if (p === "openai") {
-            return [
-                "gpt-4o",
-                "gpt-4o-mini",
-                "o1",
-                "o1-mini",
-                "gpt-4-turbo"
-            ];
-        } else {
-            return [
-                "deepseek-chat",
-                "glm-4-flash",
-                "gpt-4o-mini"
-            ];
+        var spec = getChatProviderSpec(provider);
+        return (spec && spec.defaultModels) ? spec.defaultModels : [];
+    }
+
+    function currentChatModelText() {
+        if (comboAiModel) {
+            var txt = comboAiModel.editable ? comboAiModel.editText : comboAiModel.currentText;
+            if (txt && txt.trim().length > 0) return txt.trim();
         }
+        return root.currentModel ? root.currentModel.trim() : "";
     }
 
     function setAiModelSelection(modelName) {
@@ -119,22 +78,32 @@ Window {
         }
         if (foundIdx >= 0) {
             comboAiModel.currentIndex = foundIdx
+            comboAiModel.editText = mList[foundIdx]
         } else if (modelName && modelName.length > 0) {
             var arr = Array.from(mList)
             arr.unshift(modelName)
             comboAiModel.model = arr
             comboAiModel.currentIndex = 0
+            comboAiModel.editText = modelName
+        } else {
+            comboAiModel.currentIndex = 0
+            comboAiModel.editText = (mList && mList.length > 0) ? mList[0] : ""
         }
-        root.currentModel = comboAiModel.currentText
+        root.currentModel = currentChatModelText()
     }
 
     function loadInitialSettings() {
         if (bridge) {
+            root.isSyncingSettings = true
             currentProvider = bridge.defaultAiProvider()
             currentApiKey = bridge.defaultAiApiKey()
+            customEndpoint = bridge.defaultAiEndpoint ? bridge.defaultAiEndpoint() : ""
             var savedM = bridge.defaultAiModel()
             if (provCombo) {
                 provCombo.currentIndex = getChatProvIdx(currentProvider)
+            }
+            if (customEndpointInput) {
+                customEndpointInput.text = customEndpoint
             }
             if (comboAiModel) {
                 comboAiModel.model = defaultAiModels(currentProvider)
@@ -143,6 +112,7 @@ Window {
             if (apiKeyInput) {
                 apiKeyInput.text = currentApiKey
             }
+            root.isSyncingSettings = false
         }
     }
 
@@ -213,17 +183,24 @@ Window {
 
         function onModelsLoaded(models) {
             if (models && models.length > 0) {
+                var cur = currentChatModelText()
                 comboAiModel.model = models
                 var found = -1
                 for (var i = 0; i < models.length; ++i) {
-                    if (models[i] === root.currentModel) {
+                    if (models[i] === cur) {
                         found = i
                         break
                     }
                 }
-                comboAiModel.currentIndex = (found >= 0) ? found : 0
-                root.currentModel = comboAiModel.currentText
-                modelFetchStatusText.text = "✅ 成功拉取 " + models.length + " 个可用模型，请在下拉菜单点选"
+                if (found >= 0) {
+                    comboAiModel.currentIndex = found
+                    comboAiModel.editText = models[found]
+                } else {
+                    comboAiModel.currentIndex = 0
+                    comboAiModel.editText = cur.length > 0 ? cur : models[0]
+                }
+                root.currentModel = currentChatModelText()
+                modelFetchStatusText.text = "✅ 成功拉取 " + models.length + " 个可用模型，可点选或直接手动输入"
                 modelFetchStatusText.color = "#52C41A"
             } else {
                 modelFetchStatusText.text = "⚠️ 未解析到可用模型列表"
@@ -234,6 +211,19 @@ Window {
         function onModelsLoadFailed(err) {
             modelFetchStatusText.text = "❌ " + err
             modelFetchStatusText.color = "#FF4D4F"
+        }
+
+        function onAiConnectionTested(success, msg, latency) {
+            if (btnChatTestAi) {
+                btnChatTestAi.enabled = true
+                btnChatTestAi.text = "⚡ 测试"
+            }
+            modelFetchStatusText.text = (success ? "✅ " : "❌ ") + msg
+            modelFetchStatusText.color = success ? "#52C41A" : "#FF4D4F"
+        }
+
+        function onAiSettingsChanged() {
+            loadInitialSettings()
         }
 
         function onAiAnswerFailed(q, err) {
@@ -270,8 +260,10 @@ Window {
         if (!root.currentApiKey || root.currentApiKey.length === 0) {
             if (bridge) root.currentApiKey = bridge.defaultAiApiKey()
         }
-        if (!root.currentModel || root.currentModel.length === 0) {
-            if (bridge) root.currentModel = bridge.defaultAiModel()
+        var modelToUse = currentChatModelText()
+        if (!modelToUse || modelToUse.length === 0) {
+            if (bridge) modelToUse = bridge.defaultAiModel()
+            root.currentModel = modelToUse
         }
 
         var msgs = root.chatMessages.slice()
@@ -288,7 +280,7 @@ Window {
         Qt.callLater(scrollChatToBottom)
 
         if (bridge) {
-            bridge.askAiQuestion(q, root.contextTopic, root.currentProvider, root.currentModel, root.currentApiKey, root.customEndpoint)
+            bridge.askAiQuestion(q, root.contextTopic, root.currentProvider, modelToUse, root.currentApiKey, root.customEndpoint)
         }
     }
 
@@ -300,19 +292,27 @@ Window {
     component DarkComboBox: ComboBox {
         id: dcombo
         font.pixelSize: 11
-        contentItem: Text {
+        selectTextByMouse: true
+        contentItem: TextField {
             leftPadding: 8
             rightPadding: dcombo.indicator ? (dcombo.indicator.width + dcombo.spacing) : 16
-            text: dcombo.displayText
+            text: dcombo.editable ? dcombo.editText : dcombo.displayText
+            enabled: dcombo.editable
+            autoScroll: dcombo.editable
+            readOnly: dcombo.down
+            selectByMouse: true
+            clip: true
             font: dcombo.font
             color: "#E6E6E6"
+            selectionColor: "#2D68C4"
+            selectedTextColor: "#FFFFFF"
             verticalAlignment: Text.AlignVCenter
-            elide: Text.ElideRight
+            background: Item {}
         }
         background: Rectangle {
             implicitHeight: 28
             color: "#11121A"
-            border.color: dcombo.activeFocus ? "#40A9FF" : "#35384D"
+            border.color: (dcombo.activeFocus || (dcombo.contentItem && dcombo.contentItem.activeFocus)) ? "#40A9FF" : "#35384D"
             border.width: 1
             radius: 4
         }
@@ -409,7 +409,7 @@ Window {
                     }
 
                     Text {
-                        text: root.isGenerating ? "⚡ 正在向模型请求思考与深度推导..." : "支持 Google Gemini / Grok / DeepSeek · 探讨 C++ 底层、实战与面试考点"
+                        text: root.isGenerating ? "⚡ 正在向模型请求思考与深度推导..." : "与设置中心共用同一套 AI 模型配置 · 支持 DeepSeek / Kimi / NVIDIA NIM / 兼容端点"
                         color: root.isGenerating ? "#FFD700" : "#8E8EA0"
                         font.pixelSize: 10
                     }
@@ -484,12 +484,12 @@ Window {
 
                 RowLayout {
                     Layout.fillWidth: true
-                    spacing: 12
+                    spacing: 10
 
-                    Text { text: "模型平台:"; color: "#C0C1D4"; font.pixelSize: 11; width: 60 }
+                    Text { text: "模型平台:"; color: "#C0C1D4"; font.pixelSize: 11; Layout.preferredWidth: 60 }
                     DarkComboBox {
                         id: provCombo
-                        Layout.preferredWidth: 160
+                        Layout.preferredWidth: 165
                         model: {
                             var arr = []
                             for (var i = 0; i < root.aiChatProviders.length; ++i) {
@@ -501,12 +501,17 @@ Window {
                         onActivated: function(idx) {
                             var item = root.aiChatProviders[idx]
                             if (item) {
+                                root.isSyncingSettings = true
                                 root.currentProvider = item.id
+                                root.customEndpoint = ""
+                                if (customEndpointInput) customEndpointInput.text = ""
                                 var dList = defaultAiModels(item.id)
                                 comboAiModel.model = dList
                                 comboAiModel.currentIndex = 0
-                                root.currentModel = dList[0]
-                                modelFetchStatusText.text = "已切换至 " + item.name + " 推荐模型列表，支持在下拉菜单中直接选择"
+                                comboAiModel.editText = (dList && dList.length > 0) ? dList[0] : ""
+                                root.currentModel = currentChatModelText()
+                                root.isSyncingSettings = false
+                                modelFetchStatusText.text = "已切换至 " + item.name + "，支持下拉选择或直接手动输入模型名"
                                 modelFetchStatusText.color = "#8E8EA0"
                             }
                         }
@@ -515,15 +520,23 @@ Window {
                     Text { text: "选择模型:"; color: "#C0C1D4"; font.pixelSize: 11 }
                     DarkComboBox {
                         id: comboAiModel
-                        Layout.preferredWidth: 180
+                        editable: true
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 160
                         model: defaultAiModels(root.currentProvider)
                         onActivated: function(idx) {
-                            root.currentModel = currentText
+                            comboAiModel.editText = comboAiModel.currentText
+                            root.currentModel = currentChatModelText()
+                        }
+                        onEditTextChanged: {
+                            if (!root.isSyncingSettings) {
+                                root.currentModel = editText.trim()
+                            }
                         }
                     }
 
                     Button {
-                        text: "🔄 在线拉取"
+                        text: "🔄 拉取"
                         font.pixelSize: 11
                         contentItem: Text {
                             text: parent.text
@@ -540,12 +553,42 @@ Window {
                             modelFetchStatusText.text = "正在向 " + root.currentProvider.toUpperCase() + " 在线拉取可用模型列表..."
                             modelFetchStatusText.color = "#FFD04B"
                             if (bridge) {
-                                bridge.fetchModelList(root.currentProvider, root.currentApiKey)
+                                bridge.fetchModelList(root.currentProvider, root.currentApiKey, root.customEndpoint)
                             }
                         }
                     }
 
-                    Item { Layout.fillWidth: true }
+                    Button {
+                        id: btnChatTestAi
+                        text: "⚡ 测试"
+                        font.pixelSize: 11
+                        contentItem: Text {
+                            text: parent.text
+                            color: "#FFFFFF"
+                            font.pixelSize: 11
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        background: Rectangle {
+                            radius: 4
+                            color: parent.hovered ? "#3E9646" : "#2A7232"
+                        }
+                        onClicked: {
+                            var mName = currentChatModelText()
+                            if (!root.currentApiKey || root.currentApiKey.trim().length === 0) {
+                                modelFetchStatusText.text = "❌ 请先填写 API Key"
+                                modelFetchStatusText.color = "#FF4D4F"
+                                return
+                            }
+                            btnChatTestAi.enabled = false
+                            btnChatTestAi.text = "⏳ 测试中"
+                            modelFetchStatusText.text = "正在测试连通性 (模型: " + mName + ")..."
+                            modelFetchStatusText.color = "#FFD04B"
+                            if (bridge) {
+                                bridge.testAiConnection(root.currentProvider, root.currentApiKey, mName, root.customEndpoint)
+                            }
+                        }
+                    }
 
                     Button {
                         text: "💾 保存为系统默认"
@@ -560,38 +603,76 @@ Window {
                             color: parent.hovered ? "#F5C842" : "#E5B842"
                         }
                         onClicked: {
-                            root.currentModel = comboAiModel.currentText ? comboAiModel.currentText.trim() : root.currentModel
+                            root.currentModel = currentChatModelText()
                             if (bridge) {
-                                bridge.saveAiSettings(root.currentProvider, root.currentApiKey, root.currentModel)
+                                bridge.saveAiSettings(root.currentProvider, root.currentApiKey, root.currentModel, root.customEndpoint)
                             }
                             root.showConfigPanel = false
                         }
                     }
                 }
 
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+
+                    Text { text: "兼容端点:"; color: "#C0C1D4"; font.pixelSize: 11; Layout.preferredWidth: 60 }
+                    TextField {
+                        id: customEndpointInput
+                        Layout.fillWidth: true
+                        text: root.customEndpoint
+                        color: "#FFFFFF"
+                        placeholderTextColor: "#6F7285"
+                        placeholderText: {
+                            var spec = getChatProviderSpec(root.currentProvider)
+                            if (spec.id === "custom") {
+                                return "必填 OpenAI 兼容端点，如 https://integrate.api.nvidia.com/v1/chat/completions"
+                            } else if (spec.id === "gemini") {
+                                return "可选 Gemini 反代域名，留空使用官方地址"
+                            }
+                            return "可选兼容端点，留空使用默认 (" + (spec.defaultEndpoint || "") + ")"
+                        }
+                        background: Rectangle { radius: 4; color: "#11121A"; border.color: "#35384D" }
+                        onTextChanged: {
+                            if (!root.isSyncingSettings) {
+                                root.customEndpoint = text.trim()
+                            }
+                        }
+                    }
+                }
+
                 Text {
                     id: modelFetchStatusText
-                    text: "💡 支持直接在下拉菜单中选择平台预置推荐模型，或点击「在线拉取」获取账号下所有可用模型"
+                    text: "💡 与「设置中心」共享同一套模型配置；可手输模型名（如 moonshotai/kimi-k3.1-pro）或点击「拉取」获取"
                     color: "#8E8EA0"
                     font.pixelSize: 10
                     Layout.fillWidth: true
-                    Layout.leftMargin: 72
+                    Layout.leftMargin: 70
+                    wrapMode: Text.Wrap
                 }
 
                 RowLayout {
                     Layout.fillWidth: true
-                    spacing: 12
+                    spacing: 10
 
-                    Text { text: "API 秘钥:"; color: "#C0C1D4"; font.pixelSize: 11; width: 60 }
+                    Text { text: "API 秘钥:"; color: "#C0C1D4"; font.pixelSize: 11; Layout.preferredWidth: 60 }
                     TextField {
                         id: apiKeyInput
                         Layout.fillWidth: true
                         text: root.currentApiKey
                         color: "#FFFFFF"
                         echoMode: chkShowKey.checked ? TextInput.Normal : TextInput.Password
-                        placeholderText: (root.currentProvider === "gemini") ? "在此输入 Gemini API Key (以 AIzaSy 开头)" : "在此输入对应平台 API Key"
+                        placeholderTextColor: "#6F7285"
+                        placeholderText: {
+                            var spec = getChatProviderSpec(root.currentProvider)
+                            return "在此输入 " + spec.name + " API Key (" + (spec.placeholder || "sk-...") + ")"
+                        }
                         background: Rectangle { radius: 4; color: "#11121A"; border.color: "#35384D" }
-                        onTextChanged: root.currentApiKey = text.trim()
+                        onTextChanged: {
+                            if (!root.isSyncingSettings) {
+                                root.currentApiKey = text.trim()
+                            }
+                        }
                     }
 
                     Rectangle {

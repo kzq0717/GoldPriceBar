@@ -3,6 +3,8 @@
 
 #include <QObject>
 #include <QString>
+#include <QStringList>
+#include <QVariantList>
 #include <QPointer>
 #include <QUrl>
 #include <QNetworkAccessManager>
@@ -41,10 +43,28 @@ public:
     QString defaultProvider() const;
     QString defaultApiKey() const;
     QString defaultModel() const;
+    QString defaultCustomEndpoint() const;
 
+    static QString normalizeProvider(const QString &provider);
+    static QVariantList providerOptions();
+    static QString providerDisplayName(const QString &provider);
+    static QString providerPlaceholder(const QString &provider);
+    static QString defaultProviderEndpoint(const QString &provider);
+    static QStringList defaultModelsForProvider(const QString &provider);
     static QString resolveModelForProvider(const QString &provider, const QString &requestedModel);
-    static QUrl resolveEndpointUrl(const QString &provider, const QString &model, const QString &apiKey, const QString &customEndpoint);
+    static QUrl resolveEndpointUrl(const QString &provider, const QString &model, const QString &apiKey, const QString &customEndpoint = QString());
+    static QUrl resolveModelsEndpointUrl(const QString &provider, const QString &apiKey, const QString &customEndpoint = QString());
+    static bool parseModelListResponse(const QString &provider, const QByteArray &data, QStringList &outModels, QString &outError);
     static QString selectSystemPromptForContext(const QString &contextTopic, const QString &question);
+    static QString extractApiErrorMessage(const QByteArray &data);
+    static QString formatNetworkErrorMessage(const QString &provider,
+                                             const QString &model,
+                                             QNetworkReply::NetworkError err,
+                                             const QString &errStr,
+                                             int statusCode,
+                                             qint64 elapsedMs,
+                                             int timeoutMs,
+                                             const QByteArray &responseData);
     static bool parseGeminiResponseText(const QByteArray &data, QString &outText, QString &outError);
     static bool parseOpenAiResponseText(const QString &provider, const QByteArray &data, QString &outText, QString &outError);
 
@@ -56,6 +76,15 @@ signals:
 private:
     explicit AgentAiService(QObject *parent = nullptr);
     ~AgentAiService() override;
+
+    void resolveCallConfig(const QString &provider,
+                           const QString &model,
+                           const QString &apiKey,
+                           const QString &customEndpoint,
+                           QString &outProv,
+                           QString &outModel,
+                           QString &outKey,
+                           QString &outEndpoint) const;
 
     QNetworkReply* dispatchCompletionRequest(const QString &systemPrompt,
                                              const QString &userContent,

@@ -906,26 +906,29 @@ void PriceBarWindow::checkDcaReminder() {
 void PriceBarWindow::updatePnLDisplay(double price) {
     if (!m_pnlLabel)
         return;
-    const double grams = AppSettings::instance().positionGrams();
-    const double cost = AppSettings::instance().positionCost();
-    if (grams <= 0.0 || cost <= 0.0 || price <= 0.0) {
+    const PositionPnL res = AppSettings::instance().calculateCurrentPositionPnL(price);
+    if (!res.valid) {
         m_pnlLabel->hide();
         m_pnlLabel->clear();
         return;
     }
-    const double pnl = (price - cost) * grams;
-    const double pct = (price - cost) / cost * 100.0;
     m_pnlLabel->show();
-    const QString color = pnl >= 0 ? QStringLiteral("#2ecc71") : QStringLiteral("#e74c3c");
+    const QString color = res.netPnl >= 0.0 ? QStringLiteral("#2ecc71") : QStringLiteral("#e74c3c");
     m_pnlLabel->setStyleSheet(QStringLiteral("color:%1;font-size:11px;font-weight:bold;").arg(color));
-    m_pnlLabel->setText(tr("盈 %1 (%2%)")
-            .arg(pnl, 0, 'f', 1)
-            .arg(pct, 0, 'f', 2)
-            .replace(QStringLiteral("盈 -"), QStringLiteral("亏 ")));
-    if (pnl < 0)
-        m_pnlLabel->setText(tr("亏 %1 (%2%)").arg(-pnl, 0, 'f', 1).arg(pct, 0, 'f', 2));
+    if (res.netPnl < 0.0)
+        m_pnlLabel->setText(tr("亏 %1 (%2%)").arg(-res.netPnl, 0, 'f', 1).arg(res.netPct, 0, 'f', 2));
     else
-        m_pnlLabel->setText(tr("盈 %1 (+%2%)").arg(pnl, 0, 'f', 1).arg(pct, 0, 'f', 2));
+        m_pnlLabel->setText(tr("盈 %1 (+%2%)").arg(res.netPnl, 0, 'f', 1).arg(res.netPct, 0, 'f', 2));
+    if (res.feeRate > 0.0) {
+        const QString grossSign = (res.grossPnl >= 0.0) ? QStringLiteral("+") : QStringLiteral("");
+        m_pnlLabel->setToolTip(tr("扣费后净浮盈亏（已扣 %1% 卖出费 %2 元，毛盈亏 %3%4 元）")
+                                   .arg(QString::number(res.feeRate * 100.0, 'g', 4))
+                                   .arg(res.sellFee, 0, 'f', 2)
+                                   .arg(grossSign)
+                                   .arg(res.grossPnl, 0, 'f', 1));
+    } else {
+        m_pnlLabel->setToolTip(tr("本地持仓浮盈亏（当前品种免手续费）"));
+    }
     relayoutBar();
 }
 
@@ -1332,10 +1335,17 @@ QString PriceBarWindow::buildDailyReportText() const {
                      .arg(high - low, 0, 'f', 2)
                      .arg(low > 0 ? (high - low) / low * 100.0 : 0.0, 0, 'f', 2);
     const double grams = AppSettings::instance().positionGrams();
-    const double cost = AppSettings::instance().positionCost();
-    if (grams > 0 && cost > 0 && price > 0) {
-        const double pnl = (price - cost) * grams;
-        lines += tr("持仓浮盈亏：%1 元（%2 克）\n").arg(pnl, 0, 'f', 1).arg(grams, 0, 'f', 3);
+    const PositionPnL pnl = AppSettings::instance().calculateCurrentPositionPnL(price);
+    if (pnl.valid) {
+        if (pnl.feeRate > 0.0) {
+            lines += tr("持仓净浮盈亏：%1 元（%2 克，已扣 %3% 卖出费 %4 元）\n")
+                         .arg(pnl.netPnl, 0, 'f', 1)
+                         .arg(grams, 0, 'f', 3)
+                         .arg(QString::number(pnl.feeRate * 100.0, 'g', 4))
+                         .arg(pnl.sellFee, 0, 'f', 2);
+        } else {
+            lines += tr("持仓浮盈亏：%1 元（%2 克）\n").arg(pnl.netPnl, 0, 'f', 1).arg(grams, 0, 'f', 3);
+        }
     }
     if (m_lastSecondaryPrice > 0)
         lines += tr("对照价：%1\n").arg(m_lastSecondaryPrice, 0, 'f', 2);

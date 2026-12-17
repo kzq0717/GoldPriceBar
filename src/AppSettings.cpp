@@ -8,6 +8,7 @@
 #include <QtGlobal>
 
 #include <QCoreApplication>
+#include <cmath>
 
 #ifdef Q_OS_WIN
 static const QString kAutoStartRegPath = QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -158,6 +159,7 @@ void AppSettings::setLlmProvider(const QString &provider) {
         p != QStringLiteral("glm") &&
         p != QStringLiteral("qwen") &&
         p != QStringLiteral("moonshot") &&
+        p != QStringLiteral("nvidia") &&
         p != QStringLiteral("openai") &&
         p != QStringLiteral("custom") &&
         p != QStringLiteral("xai")) {
@@ -169,8 +171,20 @@ void AppSettings::setLlmProvider(const QString &provider) {
     }
 }
 
+QString AppSettings::llmCustomEndpoint() const {
+    return m_llmCustomEndpoint;
+}
+
+void AppSettings::setLlmCustomEndpoint(const QString &endpoint) {
+    const QString e = endpoint.trimmed();
+    if (m_llmCustomEndpoint != e) {
+        m_llmCustomEndpoint = e;
+        emit settingsChanged();
+    }
+}
+
 void AppSettings::setXaiModel(const QString &model) {
-    const QString m = model.isEmpty() ? QStringLiteral("grok-4.6") : model;
+    const QString m = model.trimmed();
     if (m_xaiModel != m) {
         m_xaiModel = m;
         emit settingsChanged();
@@ -623,6 +637,41 @@ void AppSettings::setFeeRate(double rate) {
     }
 }
 
+double AppSettings::effectiveSellFeeRate(const QString &source) const {
+    const QString src = (source.trimmed().isEmpty() ? m_dataSource : source).trimmed().toLower();
+    if (src == QStringLiteral("gj") || src == QStringLiteral("xau") || src == QStringLiteral("london"))
+        return 0.0;
+    return qBound(0.0, m_feeRate, 0.5);
+}
+
+PositionPnL AppSettings::calculatePositionPnL(double price, double grams, double cost, double feeRate) {
+    PositionPnL out;
+    if (!std::isfinite(price) || !std::isfinite(grams) || !std::isfinite(cost) || !std::isfinite(feeRate))
+        return out;
+    if (price <= 0.0 || grams <= 0.0 || cost <= 0.0)
+        return out;
+
+    const double rate = qBound(0.0, feeRate, 0.5);
+    out.valid = true;
+    out.feeRate = rate;
+    out.totalCost = cost * grams;
+    out.grossValue = price * grams;
+    out.sellFee = out.grossValue * rate;
+    out.netValue = out.grossValue - out.sellFee;
+    out.grossPnl = out.grossValue - out.totalCost;
+    out.netPnl = out.netValue - out.totalCost;
+    if (std::abs(out.netPnl) < 1e-6)
+        out.netPnl = 0.0;
+    out.netPct = (out.totalCost > 0.0) ? (out.netPnl / out.totalCost * 100.0) : 0.0;
+    if (std::abs(out.netPct) < 1e-8)
+        out.netPct = 0.0;
+    return out;
+}
+
+PositionPnL AppSettings::calculateCurrentPositionPnL(double price) const {
+    return calculatePositionPnL(price, m_positionGrams, m_positionCost, effectiveSellFeeRate());
+}
+
 bool AppSettings::premiumAlertEnabled() const {
     return m_premiumAlertEnabled;
 }
@@ -714,8 +763,8 @@ void AppSettings::load() {
     if (m_forecastIntervalSec > 3600)
         m_forecastIntervalSec = 3600;
 
-    m_xaiApiKey = s.value("xaiApiKey", "").toString();
-    m_xaiModel = s.value("xaiModel", "grok-4.6").toString();
+    m_xaiApiKey = s.value("xaiApiKey", "").toString().trimmed();
+    m_xaiModel = s.value("xaiModel", "").toString().trimmed();
 
     m_llmProvider = s.value("llmProvider", "deepseek").toString().trimmed().toLower();
     if (m_llmProvider == QStringLiteral("zhipu")) m_llmProvider = QStringLiteral("glm");
@@ -724,11 +773,13 @@ void AppSettings::load() {
         m_llmProvider != QStringLiteral("glm") &&
         m_llmProvider != QStringLiteral("qwen") &&
         m_llmProvider != QStringLiteral("moonshot") &&
+        m_llmProvider != QStringLiteral("nvidia") &&
         m_llmProvider != QStringLiteral("openai") &&
         m_llmProvider != QStringLiteral("custom") &&
         m_llmProvider != QStringLiteral("xai")) {
         m_llmProvider = QStringLiteral("deepseek");
     }
+    m_llmCustomEndpoint = s.value("llmCustomEndpoint", "").toString().trimmed();
 
     m_databaseDir = s.value("databaseDir", "").toString().trimmed();
     m_planEnabled = s.value("planEnabled", false).toBool();
@@ -812,6 +863,7 @@ void AppSettings::save() {
     s.setValue("xaiApiKey", m_xaiApiKey);
     s.setValue("xaiModel", m_xaiModel);
     s.setValue("llmProvider", m_llmProvider);
+    s.setValue("llmCustomEndpoint", m_llmCustomEndpoint);
     s.setValue("databaseDir", m_databaseDir);
     s.setValue("planEnabled", m_planEnabled);
     s.setValue("planBuyPrice", m_planBuyPrice);

@@ -69,11 +69,23 @@ private:
 
     void fallbackLocal(const QString& source, const QString& tag);
     void parseLlmResponse(const QByteArray& raw);
+    void ensureSeededFromDb(const QString& source);
+    void stabilizeAndEnsureConsistency(ForecastResult& next,
+                                         double actH,
+                                         double actL,
+                                         const QDateTime& actHTime,
+                                         const QDateTime& actLTime,
+                                         double curPrice,
+                                         double atr,
+                                         bool hasLocalFr,
+                                         const struct ForecastLocalSnapshot* localSnap);
+    bool shouldPersistLog(const ForecastResult& prev, const ForecastResult& next, qint64 nowMs) const;
 
     QNetworkAccessManager* m_nam = nullptr;
     QPointer<QNetworkReply> m_pendingReply;
     ForecastResult m_lastResult;
     qint64 m_lastRequestMs = 0;
+    qint64 m_lastLoggedMs = 0;
     QString m_currentSource;
     QString m_modelName;
     QString m_provider;

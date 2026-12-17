@@ -5,6 +5,19 @@
 #include <QString>
 #include <QTime>
 
+/** 持仓扣费前后浮动盈亏核算结果 */
+struct PositionPnL {
+    bool valid = false;
+    double feeRate = 0.0;
+    double totalCost = 0.0;
+    double grossValue = 0.0;
+    double sellFee = 0.0;
+    double netValue = 0.0;
+    double grossPnl = 0.0;
+    double netPnl = 0.0;
+    double netPct = 0.0;
+};
+
 class AppSettings : public QObject {
     Q_OBJECT
 
@@ -41,9 +54,13 @@ class AppSettings : public QObject {
     QString xaiModel() const;
     void setXaiModel(const QString &model);
 
-    /** 大模型提供方：xai | gemini */
+    /** 大模型提供方：deepseek | glm | qwen | moonshot | nvidia | xai | gemini | openai | custom */
     QString llmProvider() const;
     void setLlmProvider(const QString &provider);
+
+    /** OpenAI 兼容端点 URL（或 Gemini 反代地址，留空使用服务商默认端点） */
+    QString llmCustomEndpoint() const;
+    void setLlmCustomEndpoint(const QString &endpoint);
 
     QString databaseDir() const;
     void setDatabaseDir(const QString &dir);
@@ -161,6 +178,13 @@ class AppSettings : public QObject {
     double feeRate() const;
     void setFeeRate(double rate);
 
+    /** 按品种返回实际生效的卖出手续费率（伦敦金 gj/xau/london 为 0，其余取 feeRate()） */
+    double effectiveSellFeeRate(const QString &source = QString()) const;
+
+    /** 核算持仓扣费后净浮盈亏（净盈亏 = 市值 - 卖出手续费 - 持仓成本） */
+    static PositionPnL calculatePositionPnL(double price, double grams, double cost, double feeRate);
+    PositionPnL calculateCurrentPositionPnL(double price) const;
+
     /** 溢价监测：主/对照价比值偏离近窗均值超过阈值则提醒（百分比） */
     bool premiumAlertEnabled() const;
     void setPremiumAlertEnabled(bool on);
@@ -200,8 +224,9 @@ class AppSettings : public QObject {
     int m_sentimentIntervalMinutes = 10;
     int m_forecastIntervalSec = 60;
     QString m_xaiApiKey;
-    QString m_xaiModel = "grok-4.6";
-    QString m_llmProvider = "xai";
+    QString m_xaiModel;
+    QString m_llmProvider = "deepseek";
+    QString m_llmCustomEndpoint;
     QString m_databaseDir;
     double m_alertHigh = 0.0;
     bool m_planEnabled = false;

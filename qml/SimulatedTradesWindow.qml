@@ -201,7 +201,7 @@ Window {
                     anchors.fill: parent
                     anchors.margins: 8
                     spacing: 2
-                    Text { text: "持仓浮动盈亏"; color: "#8E8EA6"; font.pixelSize: 10 }
+                    Text { text: "持仓净浮盈亏 (扣费后)"; color: "#8E8EA6"; font.pixelSize: 10 }
                     Text {
                         text: (bridge && bridge.hasPosition && bridge.pnlText.length > 0) ? bridge.pnlText : "无持仓"
                         color: (bridge && bridge.hasPosition) ? bridge.pnlColor : "#8E8EA6"

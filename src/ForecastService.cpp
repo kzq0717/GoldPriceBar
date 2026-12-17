@@ -1,4 +1,5 @@
 #include "ForecastService.h"
+#include "AgentAiService.h"
 #include "AppSettings.h"
 #include "ExtremeDatabase.h"
 #include "HistoryCache.h"
@@ -17,7 +18,41 @@
 #include <QJsonDocument>
 #include <QRegularExpression>
 
+struct ForecastLocalSnapshot {
+    double predHigh = 0.0;
+    double predLow = 0.0;
+    QString predHighTimeWindow;
+    QString predLowTimeWindow;
+    double highAlreadyInProb = 0.0;
+    double lowAlreadyInProb = 0.0;
+    double peakWindowProb = 0.0;
+};
+
 namespace {
+bool isWindowEstablished(const QString& win) {
+    return win.contains(QStringLiteral("已确立"))
+           || win.contains(QStringLiteral("已现"))
+           || win.contains(QStringLiteral("大概率已"));
+}
+
+bool parseTimeWindowRange(const QString& win, QTime& outStart, QTime& outEnd) {
+    static const QRegularExpression re(QStringLiteral("(\\d{1,2}):(\\d{2})\\s*[-–~]\\s*(\\d{1,2}):(\\d{2})"));
+    const auto m = re.match(win);
+    if (!m.hasMatch())
+        return false;
+    int sh = m.captured(1).toInt();
+    int sm = m.captured(2).toInt();
+    int eh = m.captured(3).toInt();
+    int em = m.captured(4).toInt();
+    if (eh == 24 && em == 0) {
+        eh = 23;
+        em = 59;
+    }
+    outStart = QTime(qBound(0, sh, 23), qBound(0, sm, 59));
+    outEnd = QTime(qBound(0, eh, 23), qBound(0, em, 59));
+    return outStart.isValid() && outEnd.isValid();
+}
+
 double computeDayFrac(const QString& src, const QTime& nowT) {
     if (src == QStringLiteral("gj") || src == QStringLiteral("xau")) {
         return nowT.msecsSinceStartOfDay() / (24.0 * 3600.0 * 1000.0);
@@ -104,6 +139,7 @@ void ForecastService::cancelPending() {
 
 void ForecastService::requestForecast(const QString& source, bool forceOnline) {
     const QString src = source.trimmed().isEmpty() ? AppSettings::instance().dataSource() : source.trimmed();
+    ensureSeededFromDb(src);
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
 
     // 节流：同品种有大模型配置时，节流间隔根据用户配置的 forecastIntervalSec（最低 30 秒），避免消耗额度过频
@@ -116,8 +152,9 @@ void ForecastService::requestForecast(const QString& source, bool forceOnline) {
     m_lastRequestMs = nowMs;
     m_currentSource = src;
 
+    const auto &ai = AgentAiService::instance();
     const bool online = AppSettings::instance().forecastOnline();
-    const QString apiKey = AppSettings::instance().xaiApiKey().trimmed();
+    const QString apiKey = ai.defaultApiKey();
 
     if (!online || apiKey.isEmpty()) {
         const QString tag = apiKey.isEmpty() ? tr("无Key·本地算法") : tr("本地算法");
@@ -127,17 +164,9 @@ void ForecastService::requestForecast(const QString& source, bool forceOnline) {
 
     cancelPending();
 
-    m_provider = AppSettings::instance().llmProvider();
-    m_modelName = AppSettings::instance().xaiModel().trimmed();
-    if (m_modelName.isEmpty()) {
-        if (m_provider == QStringLiteral("gemini")) m_modelName = QStringLiteral("gemini-flash-latest");
-        else if (m_provider == QStringLiteral("deepseek")) m_modelName = QStringLiteral("deepseek-chat");
-        else if (m_provider == QStringLiteral("glm") || m_provider == QStringLiteral("zhipu")) m_modelName = QStringLiteral("glm-4-flash");
-        else if (m_provider == QStringLiteral("qwen")) m_modelName = QStringLiteral("qwen-plus");
-        else if (m_provider == QStringLiteral("moonshot")) m_modelName = QStringLiteral("moonshot-v1-8k");
-        else if (m_provider == QStringLiteral("openai")) m_modelName = QStringLiteral("gpt-4o-mini");
-        else m_modelName = QStringLiteral("grok-2-latest");
-    }
+    m_provider = ai.defaultProvider();
+    m_modelName = ai.defaultModel();
+    const QString customEndpoint = ai.defaultCustomEndpoint();
 
     // 收集多维度上下文数据
     double actH = 0.0, actL = 0.0;
@@ -201,7 +230,7 @@ void ForecastService::requestForecast(const QString& source, bool forceOnline) {
         "5. 【消息面与宏观深度融合】：\n"
         "   - 若消息面为【利空消息驱动】或重大宏观压力（如金价重挫破位、美元暴涨、地缘缓和、非农/CPI超预期压制）：严禁虚报反弹高点！必须将全日最高价严密压制在阻力位附近，提示高点大概率已现、防范回落风险；\n"
         "   - 若消息面为【利多消息驱动】（如地缘突发升级、避险飙升、央行大举购金）：可适度扩展上方阻力目标，提示关注主升突破，但仍须注意高位兑现节奏；\n"
-        "   - 保持极值预测在全日区间的权威稳定性，严禁在几分钟内因价格微小噪点大幅反复跳变修改全日极值。\n\n"
+        "   - 保持极值预测在全日区间的权威稳定性，严禁在几分钟内因价格微小噪点大幅反复跳变修改全日极值；若 pred_high > 已出现今高 + 1.5，说明仍有上行预期，pred_high_time_window 必须给出未来时段（如 \"13:30-14:00\"），严禁自相矛盾地填写 \"已于HH:mm确立\"。\n\n"
         "任务目标：推测全日实际最高价与最低价、极值最可能出现的【精准时间节点/窗口】、核心驱动催化剂及操作演变路径。\n\n"
         "输出规范：\n"
         "必须且仅输出单行合法 JSON 对象，严禁 Markdown 代码块、严禁包含思考过程与列表。字段定义：\n"
@@ -286,6 +315,16 @@ void ForecastService::requestForecast(const QString& source, bool forceOnline) {
         }
     }
 
+    QString prevAnchorBlock;
+    if (m_lastResult.valid && m_lastResult.timestamp.date() == QDate::currentDate()) {
+        prevAnchorBlock = QStringLiteral(
+            "【上一轮有效推演基准（保持连贯性，无实质破位或重大新催化勿频繁跳变）】\n"
+            "上轮预高=%1 | 上轮预低=%2 | 上轮高点时段=%3 | 上轮低点时段=%4\n")
+            .arg(m_lastResult.predHigh, 0, 'f', 2)
+            .arg(m_lastResult.predLow, 0, 'f', 2)
+            .arg(m_lastResult.predHighTimeWindow, m_lastResult.predLowTimeWindow);
+    }
+
     const QString userPrompt = QStringLiteral(
         "时间(本地): %1\n"
         "品种代码: %2（zs/ms=积存金元/克，gj=伦敦金美元/盎司）\n"
@@ -297,8 +336,9 @@ void ForecastService::requestForecast(const QString& source, bool forceOnline) {
         "当前交易时段: %10\n"
         "今日宏观事件: %11%12\n"
         "最新要闻舆情:\n%13\n"
-        "【本地引擎结构化事实】\n%14\n"
-        "最近分时采样:\n%15\n"
+        "%14"
+        "【本地引擎结构化事实】\n%15\n"
+        "最近分时采样:\n%16\n"
         "请按要求输出 JSON。")
         .arg(nowStr, src)
         .arg(lastPrice, 0, 'f', 2)
@@ -311,23 +351,29 @@ void ForecastService::requestForecast(const QString& source, bool forceOnline) {
         .arg(sessionDesc)
         .arg(macroEvents, pendingAlert.isEmpty() ? QString() : (QStringLiteral(" [预警: ") + pendingAlert + QStringLiteral("]")))
         .arg(sentimentSummary)
+        .arg(prevAnchorBlock)
         .arg(localEngineBlock)
         .arg(seriesText);
 
+    const QUrl url = AgentAiService::resolveEndpointUrl(m_provider, m_modelName, apiKey, customEndpoint);
+    if (!url.isValid() || url.isEmpty()) {
+        Logger::warn(QStringLiteral("ForecastService: invalid/empty endpoint for provider=%1").arg(m_provider));
+        fallbackLocal(src, tr("未配置兼容端点·本地算法"));
+        return;
+    }
+
     QNetworkRequest request;
     request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("GoldPriceBarLite/1.0"));
-    request.setTransferTimeout(50000);
+    request.setTransferTimeout(60000);
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    request.setUrl(url);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
 
     if (m_provider == QStringLiteral("gemini")) {
         QString model = m_modelName;
         if (model.startsWith(QStringLiteral("models/"))) {
             model = model.mid(7);
         }
-        const QUrl url(QStringLiteral("https://generativelanguage.googleapis.com/v1beta/models/%1:generateContent?key=%2")
-                           .arg(model, QString::fromUtf8(QUrl::toPercentEncoding(apiKey))));
-        request.setUrl(url);
-        request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
 
         QJsonObject body;
         QJsonArray contents;
@@ -377,28 +423,12 @@ void ForecastService::requestForecast(const QString& source, bool forceOnline) {
         Logger::info(QStringLiteral("ForecastService: sending Gemini request model=%1").arg(model));
         m_pendingReply = m_nam->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
     } else {
-        QUrl url;
-        if (m_provider == QStringLiteral("deepseek")) {
-            url = QUrl(QStringLiteral("https://api.deepseek.com/chat/completions"));
-        } else if (m_provider == QStringLiteral("glm") || m_provider == QStringLiteral("zhipu")) {
-            url = QUrl(QStringLiteral("https://open.bigmodel.cn/api/paas/v4/chat/completions"));
-        } else if (m_provider == QStringLiteral("qwen")) {
-            url = QUrl(QStringLiteral("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"));
-        } else if (m_provider == QStringLiteral("moonshot")) {
-            url = QUrl(QStringLiteral("https://api.moonshot.cn/v1/chat/completions"));
-        } else if (m_provider == QStringLiteral("openai")) {
-            url = QUrl(QStringLiteral("https://api.openai.com/v1/chat/completions"));
-        } else {
-            url = QUrl(QStringLiteral("https://api.x.ai/v1/chat/completions"));
-        }
-        request.setUrl(url);
-        request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
         request.setRawHeader("Authorization", QByteArray("Bearer ") + apiKey.toUtf8());
 
         QJsonObject body;
         body.insert(QStringLiteral("model"), m_modelName);
         body.insert(QStringLiteral("temperature"), 0.3);
-        body.insert(QStringLiteral("max_tokens"), 1024);
+        body.insert(QStringLiteral("max_tokens"), m_modelName.contains(QStringLiteral("-8k"), Qt::CaseInsensitive) ? 2048 : 4096);
         QJsonArray messages;
         messages.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("system")}, {QStringLiteral("content"), systemPrompt}});
         messages.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), userPrompt}});
@@ -497,6 +527,8 @@ void ForecastService::onReplyFinished() {
     }
 
     const auto err = reply->error();
+    const QString errStr = reply->errorString();
+    const int statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     QByteArray raw;
     if (reply->isOpen()) {
         raw = reply->readAll();
@@ -505,25 +537,9 @@ void ForecastService::onReplyFinished() {
     reply->disconnect(this);
     reply->deleteLater();
 
-    if (err == QNetworkReply::OperationCanceledError) {
-        Logger::info(QStringLiteral("ForecastService: request canceled"));
-        return;
-    }
-
     if (err != QNetworkReply::NoError) {
-        QString friendlyError;
-        const int statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        if (statusCode == 429) {
-            friendlyError = tr("API 配额超限或请求频次过高 (HTTP 429: Quota exceeded)");
-        } else if (statusCode == 404) {
-            friendlyError = tr("模型不存在或已弃用 (HTTP 404)");
-        } else if (statusCode == 401) {
-            friendlyError = tr("API Key 鉴权失败 (HTTP 401)");
-        } else if (err == QNetworkReply::ProxyConnectionRefusedError || reply->errorString().contains(QStringLiteral("Proxy"), Qt::CaseInsensitive)) {
-            friendlyError = tr("无法连接本地代理服务 (%1:%2)").arg(AppSettings::instance().proxyHost(), QString::number(AppSettings::instance().proxyPort()));
-        } else {
-            friendlyError = reply->errorString();
-        }
+        const QString friendlyError = AgentAiService::formatNetworkErrorMessage(
+            m_provider, m_modelName, err, errStr, statusCode, 60000, 60000, raw);
 
         Logger::warn(QStringLiteral("ForecastService HTTP error: %1 (status %2) body=%3")
                          .arg(friendlyError, QString::number(statusCode), QString::fromUtf8(raw.left(400))));
@@ -535,40 +551,15 @@ void ForecastService::onReplyFinished() {
 }
 
 void ForecastService::parseLlmResponse(const QByteArray& raw) {
-    QJsonParseError pe{};
-    const QJsonDocument doc = QJsonDocument::fromJson(raw, &pe);
-    if (pe.error != QJsonParseError::NoError || !doc.isObject()) {
-        Logger::warn(QStringLiteral("ForecastService: failed to parse HTTP JSON response"));
+    QString content;
+    QString parseErr;
+    const bool parsedOk = (m_provider == QStringLiteral("gemini"))
+                              ? AgentAiService::parseGeminiResponseText(raw, content, parseErr)
+                              : AgentAiService::parseOpenAiResponseText(m_provider, raw, content, parseErr);
+    if (!parsedOk) {
+        Logger::warn(QStringLiteral("ForecastService: failed to extract LLM text (%1)").arg(parseErr));
         fallbackLocal(m_currentSource, tr("解析失败·本地算法"));
         return;
-    }
-
-    const QJsonObject root = doc.object();
-    QString content;
-
-    if (root.contains(QStringLiteral("candidates"))) {
-        const QJsonArray cands = root.value(QStringLiteral("candidates")).toArray();
-        if (!cands.isEmpty()) {
-            const QJsonObject c0 = cands.at(0).toObject();
-            const QJsonObject contentObj = c0.value(QStringLiteral("content")).toObject();
-            const QJsonArray parts = contentObj.value(QStringLiteral("parts")).toArray();
-            for (const QJsonValue& pv : parts) {
-                const QJsonObject pObj = pv.toObject();
-                // 关键修复：坚决过滤 Gemini 思考模型 thought 推理分块，杜绝与最终 JSON 内容混杂导致解析失败
-                if (pObj.value(QStringLiteral("thought")).toBool()) {
-                    continue;
-                }
-                const QString tx = pObj.value(QStringLiteral("text")).toString();
-                if (!tx.isEmpty()) {
-                    if (!content.isEmpty()) content += QLatin1Char('\n');
-                    content += tx;
-                }
-            }
-        }
-    } else if (root.contains(QStringLiteral("choices"))) {
-        content = root.value(QStringLiteral("choices")).toArray().at(0).toObject()
-                      .value(QStringLiteral("message")).toObject()
-                      .value(QStringLiteral("content")).toString();
     }
 
     content = content.trimmed();
@@ -685,9 +676,26 @@ void ForecastService::parseLlmResponse(const QByteArray& raw) {
 
     // 保留模型给出的客观预测阻力位与支撑位基准，不随实际价格波动强制抹除原始预测
     double actH = 0.0, actL = 0.0;
-    HistoryCache::instance().todayHigh(actH);
-    HistoryCache::instance().todayLow(actL);
-    // 仅在预测值明显颠倒异常时做底线修正
+    QDateTime actHTime, actLTime;
+    HistoryCache::instance().todayHighPoint(actHTime, actH);
+    HistoryCache::instance().todayLowPoint(actLTime, actL);
+    const auto ptsSamples = ExtremeDatabase::instance().loadIntradaySamples(
+        QDate::currentDate(), m_currentSource);
+    std::vector<goldsdk::IntradayPoint> pts;
+    pts.reserve(static_cast<size_t>(ptsSamples.size()));
+    for (const auto& pt : ptsSamples) {
+        pts.push_back({pt.first.toMSecsSinceEpoch(), pt.second});
+        if (actH <= 0.0 || pt.second > actH) {
+            actH = pt.second;
+            actHTime = pt.first;
+        }
+        if (actL <= 0.0 || pt.second < actL) {
+            actL = pt.second;
+            actLTime = pt.first;
+        }
+    }
+    const double curPrice = !pts.empty() ? pts.back().price : (actH > 0.0 ? (actH + actL) * 0.5 : predHigh);
+
     if (predHigh < predLow) {
         qSwap(predHigh, predLow);
     }
@@ -707,141 +715,124 @@ void ForecastService::parseLlmResponse(const QByteArray& raw) {
     catalyst = cleanField(catalyst, 32);
     brief    = cleanField(brief, 60);
 
-    // 稳定性阻尼平滑：若当日已存在历史有效预测且未被突破，对大模型反复请求进行平滑融合，杜绝几分钟内数字大幅跳跃
-    if (m_lastResult.valid && m_lastResult.predHigh > 0.0 && m_lastResult.predLow > 0.0
-        && m_lastResult.timestamp.date() == QDate::currentDate()) {
-        const double oldH = m_lastResult.predHigh;
-        const double oldL = m_lastResult.predLow;
-        if (predHigh >= actH) {
-            predHigh = qRound((oldH * 0.65 + predHigh * 0.35) * 100.0) / 100.0;
-        }
-        if (actL <= 0.0 || predLow <= actL) {
-            predLow = qRound((oldL * 0.65 + predLow * 0.35) * 100.0) / 100.0;
-        }
-    }
-    if (actH > 0.0) predHigh = qMax(predHigh, actH);
-    if (actL > 0.0) predLow = qMin(predLow, actL);
+    const ForecastResult prevSnapshot = m_lastResult;
+    ForecastResult nextRes;
+    nextRes.valid = true;
+    nextRes.predHigh = predHigh;
+    nextRes.predLow = predLow;
+    nextRes.predHighTimeWindow = highTime.isEmpty() ? QStringLiteral("20:30 - 22:30 (美盘主浪)") : highTime;
+    nextRes.predLowTimeWindow  = lowTime.isEmpty()  ? QStringLiteral("15:00 - 16:30 (欧盘探底)") : lowTime;
+    nextRes.scenario = scenario;
+    nextRes.keyCatalyst = catalyst;
+    nextRes.bias = bias.isEmpty() ? tr("震荡") : bias;
+    nextRes.brief = brief.isEmpty() ? scenario : brief;
+    nextRes.confidence = conf;
 
-    m_lastResult.valid = true;
-    m_lastResult.predHigh = predHigh;
-    m_lastResult.predLow = predLow;
-    m_lastResult.predHighTimeWindow = highTime.isEmpty() ? QStringLiteral("20:30 - 22:30 (美盘主浪)") : highTime;
-    m_lastResult.predLowTimeWindow  = lowTime.isEmpty()  ? QStringLiteral("15:00 - 16:30 (欧盘探底)") : lowTime;
-    m_lastResult.scenario = scenario;
-    m_lastResult.keyCatalyst = catalyst;
-    m_lastResult.bias = bias.isEmpty() ? tr("震荡") : bias;
-    m_lastResult.brief = brief.isEmpty() ? scenario : brief;
-    m_lastResult.confidence = conf;
-    // LLM 路径补充本地概率/多日（若可算）
+    // LLM 路径始终实时补充本地概率/多日（移除 peakWindowProb<=0 导致全天冻结不更新的缺陷）
     {
         const QTime nowT = QTime::currentTime();
         const double dayFrac = computeDayFrac(m_currentSource, nowT);
         const auto fctx = buildForecastContext(m_currentSource, actH, actL, dayFrac);
         const auto& trend = fctx.multiDayTrend;
         if (trend.valid)
-            m_lastResult.multiDayBias = QString::fromUtf8(trend.label());
-        else
-            m_lastResult.multiDayBias.clear();
+            nextRes.multiDayBias = QString::fromUtf8(trend.label());
 
-        const auto ptsSamples = ExtremeDatabase::instance().loadIntradaySamples(
-            QDate::currentDate(), m_currentSource);
-        std::vector<goldsdk::IntradayPoint> pts;
-        pts.reserve(static_cast<size_t>(ptsSamples.size()));
-        for (const auto& pt : ptsSamples) {
-            goldsdk::IntradayPoint ip;
-            ip.epochMs = pt.first.toMSecsSinceEpoch();
-            ip.price = pt.second;
-            pts.push_back(ip);
-        }
+        const auto fr = goldsdk::ForecastEngine::dayRangeWithContext(pts, fctx);
+        ForecastLocalSnapshot snap;
+        if (fr.valid) {
+            nextRes.highAlreadyInProb = fr.highAlreadyInProb;
+            nextRes.lowAlreadyInProb = fr.lowAlreadyInProb;
+            nextRes.remainingUpside = fr.remainingUpside;
+            nextRes.peakWindowProb = fr.peakWindowProb;
 
-        // 概率类仍以本地引擎为准（若有上次本地结果则保留；否则基于完整上下文计算）
-        if (m_lastResult.peakWindowProb <= 0.0) {
-            const auto fr = goldsdk::ForecastEngine::dayRangeWithContext(pts, fctx);
-            if (fr.valid) {
-                m_lastResult.highAlreadyInProb = fr.highAlreadyInProb;
-                m_lastResult.lowAlreadyInProb = fr.lowAlreadyInProb;
-                m_lastResult.remainingUpside = fr.remainingUpside;
-                m_lastResult.peakWindowProb = fr.peakWindowProb;
+            snap.predHigh = fr.predHigh;
+            snap.predLow = fr.predLow;
+            snap.predHighTimeWindow = normalizeTo24HourTime(QString::fromStdString(fr.predHighTimeWindow));
+            snap.predLowTimeWindow = normalizeTo24HourTime(QString::fromStdString(fr.predLowTimeWindow));
+            snap.highAlreadyInProb = fr.highAlreadyInProb;
+            snap.lowAlreadyInProb = fr.lowAlreadyInProb;
+            snap.peakWindowProb = fr.peakWindowProb;
 
-                // 实战校准：仅在尾盘或极高确立概率（>=0.75）且价格明显滞涨回撤时，才对虚高的推演高点进行理性平滑约束
-                const bool lateTradingSession = (nowT.hour() >= 21 || dayFrac >= 0.80);
-                if (fr.highAlreadyInProb >= 0.75 && lateTradingSession && predHigh > fr.predHigh + 0.5) {
-                    Logger::info(QStringLiteral("ForecastService: highAlreadyInProb=%1 in late session, calibrating LLM predHigh %2 to %3")
-                                     .arg(fr.highAlreadyInProb, 0, 'f', 2)
-                                     .arg(predHigh, 0, 'f', 2)
-                                     .arg(fr.predHigh, 0, 'f', 2));
-                    predHigh = fr.predHigh;
-                    m_lastResult.predHigh = predHigh;
-                    m_lastResult.predHighTimeWindow = QString::fromStdString(fr.predHighTimeWindow);
-                } else if (predHigh < actH) {
-                    // 若 LLM 预测高点低于当前日内真实最高价，顺势抬升至真实最高价之上，杜绝违背客观事实
-                    predHigh = actH + qMax(0.15, fctx.atr * 0.1);
-                    m_lastResult.predHigh = predHigh;
-                }
+            const bool lateTradingSession = (nowT.hour() >= 21 || dayFrac >= 0.80);
+            if (fr.highAlreadyInProb >= 0.75 && lateTradingSession && nextRes.predHigh > fr.predHigh + 0.5) {
+                Logger::info(QStringLiteral("ForecastService: highAlreadyInProb=%1 in late session, calibrating LLM predHigh %2 to %3")
+                                 .arg(fr.highAlreadyInProb, 0, 'f', 2)
+                                 .arg(nextRes.predHigh, 0, 'f', 2)
+                                 .arg(fr.predHigh, 0, 'f', 2));
+                nextRes.predHigh = fr.predHigh;
+                nextRes.predHighTimeWindow = snap.predHighTimeWindow;
             }
         }
+
+        stabilizeAndEnsureConsistency(nextRes, actH, actL, actHTime, actLTime, curPrice, fctx.atr, fr.valid, fr.valid ? &snap : nullptr);
 
         // 形态识别
         goldsdk::PatternConfig pcfg;
         pcfg.feeRate = (m_currentSource == QStringLiteral("gj") || m_currentSource == QStringLiteral("xau")) ? 0.0 : AppSettings::instance().feeRate();
-        pcfg.highAlreadyInProb = m_lastResult.highAlreadyInProb;
-        pcfg.lowAlreadyInProb = m_lastResult.lowAlreadyInProb;
-        pcfg.predHigh = m_lastResult.predHigh;
-        pcfg.predLow = m_lastResult.predLow;
+        pcfg.highAlreadyInProb = nextRes.highAlreadyInProb;
+        pcfg.lowAlreadyInProb = nextRes.lowAlreadyInProb;
+        pcfg.predHigh = nextRes.predHigh;
+        pcfg.predLow = nextRes.predLow;
         pcfg.atr = fctx.atr;
         pcfg.multiDayBias = trend.valid ? trend.bias : goldsdk::TrendBias::Range;
         const auto pat = goldsdk::ForecastEngine::identifyPattern(pts, pcfg);
         if (pat.valid) {
-            m_lastResult.patternName = QString::fromStdString(pat.name);
-            m_lastResult.patternBias = QString::fromStdString(pat.bias);
-            m_lastResult.patternStrategy = QString::fromStdString(pat.strategy);
-            m_lastResult.patternResistance = pat.resistance;
-            m_lastResult.patternSupport = pat.support;
-            m_lastResult.patternBreakoutTarget = pat.breakoutTarget;
-            m_lastResult.patternFib50 = pat.fib50;
-            m_lastResult.patternFib618 = pat.fib618;
-            m_lastResult.patternRrr = pat.rrr;
-            m_lastResult.patternNetReward = pat.netReward;
-            m_lastResult.patternNetRisk = pat.netRisk;
-            m_lastResult.patternTrailingStop = pat.atrTrailingStop;
+            nextRes.patternName = QString::fromStdString(pat.name);
+            nextRes.patternBias = QString::fromStdString(pat.bias);
+            nextRes.patternStrategy = QString::fromStdString(pat.strategy);
+            nextRes.patternResistance = pat.resistance;
+            nextRes.patternSupport = pat.support;
+            nextRes.patternBreakoutTarget = pat.breakoutTarget;
+            nextRes.patternFib50 = pat.fib50;
+            nextRes.patternFib618 = pat.fib618;
+            nextRes.patternRrr = pat.rrr;
+            nextRes.patternNetReward = pat.netReward;
+            nextRes.patternNetRisk = pat.netRisk;
+            nextRes.patternTrailingStop = pat.atrTrailingStop;
         }
     }
-    m_lastResult.modeTag = (m_provider == QStringLiteral("gemini") ? tr("Gemini大模型") : tr("Grok大模型"));
-    m_lastResult.timestamp = QDateTime::currentDateTime();
+    nextRes.modeTag = AgentAiService::providerDisplayName(m_provider);
+    nextRes.timestamp = QDateTime::currentDateTime();
 
     const auto impact = SentimentService::instance().recentMarketImpact(6);
     if (impact.hasImpact) {
-        if (impact.bias == QStringLiteral("bullish") && !m_lastResult.keyCatalyst.contains(QStringLiteral("利多"))) {
-            m_lastResult.keyCatalyst = QStringLiteral("🟢【利多消息驱动】%1 (%2) | %3")
-                                           .arg(impact.topTitle,
-                                                impact.topTime.isValid() ? impact.topTime.toString(QStringLiteral("HH:mm")) : QStringLiteral("近期"),
-                                                m_lastResult.keyCatalyst);
-        } else if (impact.bias == QStringLiteral("bearish") && !m_lastResult.keyCatalyst.contains(QStringLiteral("利空"))) {
-            m_lastResult.keyCatalyst = QStringLiteral("🔴【利空消息驱动】%1 (%2) | %3")
-                                           .arg(impact.topTitle,
-                                                impact.topTime.isValid() ? impact.topTime.toString(QStringLiteral("HH:mm")) : QStringLiteral("近期"),
-                                                m_lastResult.keyCatalyst);
+        if (impact.bias == QStringLiteral("bullish") && !nextRes.keyCatalyst.contains(QStringLiteral("利多"))) {
+            nextRes.keyCatalyst = QStringLiteral("🟢【利多消息驱动】%1 (%2) | %3")
+                                      .arg(impact.topTitle,
+                                           impact.topTime.isValid() ? impact.topTime.toString(QStringLiteral("HH:mm")) : QStringLiteral("近期"),
+                                           nextRes.keyCatalyst);
+        } else if (impact.bias == QStringLiteral("bearish") && !nextRes.keyCatalyst.contains(QStringLiteral("利空"))) {
+            nextRes.keyCatalyst = QStringLiteral("🔴【利空消息驱动】%1 (%2) | %3")
+                                      .arg(impact.topTitle,
+                                           impact.topTime.isValid() ? impact.topTime.toString(QStringLiteral("HH:mm")) : QStringLiteral("近期"),
+                                           nextRes.keyCatalyst);
         }
     }
 
-    // 存库与统计
-    const int horizonSec = eodHorizonSeconds(m_currentSource, m_lastResult.timestamp);
-    ExtremeDatabase::instance().insertForecastLog(
-        m_lastResult.timestamp, m_currentSource, m_lastResult.modeTag,
-        m_lastResult.predHigh, m_lastResult.predLow,
-        actH > 0 ? (actH + actL) * 0.5 : predHigh,
-        m_lastResult.brief,
-        m_lastResult.predHighTimeWindow,
-        m_lastResult.predLowTimeWindow,
-        m_lastResult.keyCatalyst,
-        horizonSec);
+    m_lastResult = nextRes;
 
-    ForecastTracker::instance().recordDayRange(
-        m_lastResult.timestamp, horizonSec, m_lastResult.predHigh, m_lastResult.predLow, m_lastResult.modeTag);
+    // 存库与统计（若相对上次记录变化微弱且在间隔内，避免刷屏重复写入）
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const int horizonSec = eodHorizonSeconds(m_currentSource, m_lastResult.timestamp);
+    if (shouldPersistLog(prevSnapshot, m_lastResult, nowMs)) {
+        ExtremeDatabase::instance().insertForecastLog(
+            m_lastResult.timestamp, m_currentSource, m_lastResult.modeTag,
+            m_lastResult.predHigh, m_lastResult.predLow,
+            actH > 0 ? (actH + actL) * 0.5 : m_lastResult.predHigh,
+            m_lastResult.brief,
+            m_lastResult.predHighTimeWindow,
+            m_lastResult.predLowTimeWindow,
+            m_lastResult.keyCatalyst,
+            horizonSec);
+
+        ForecastTracker::instance().recordDayRange(
+            m_lastResult.timestamp, horizonSec, m_lastResult.predHigh, m_lastResult.predLow, m_lastResult.modeTag);
+        m_lastLoggedMs = nowMs;
+    }
 
     Logger::info(QStringLiteral("ForecastService: LLM forecast success! high=%1 (%2) low=%3 (%4) catalyst=%5")
-                     .arg(predHigh, 0, 'f', 2).arg(m_lastResult.predHighTimeWindow)
-                     .arg(predLow, 0, 'f', 2).arg(m_lastResult.predLowTimeWindow)
+                     .arg(m_lastResult.predHigh, 0, 'f', 2).arg(m_lastResult.predHighTimeWindow)
+                     .arg(m_lastResult.predLow, 0, 'f', 2).arg(m_lastResult.predLowTimeWindow)
                      .arg(catalyst));
 
     emit forecastUpdated(m_lastResult);
@@ -849,6 +840,8 @@ void ForecastService::parseLlmResponse(const QByteArray& raw) {
 
 void ForecastService::fallbackLocal(const QString& source, const QString& tag) {
     const QString src = source.isEmpty() ? AppSettings::instance().dataSource() : source;
+    ensureSeededFromDb(src);
+
     double actH = 0.0, actL = 0.0;
     QDateTime hTime, lTime;
     HistoryCache::instance().todayHighPoint(hTime, actH);
@@ -859,8 +852,8 @@ void ForecastService::fallbackLocal(const QString& source, const QString& tag) {
     pts.reserve(ptsSamples.size());
     for (const auto& p : ptsSamples) {
         pts.push_back({p.first.toMSecsSinceEpoch(), p.second});
-        if (actH <= 0.0 || p.second > actH) actH = p.second;
-        if (actL <= 0.0 || p.second < actL) actL = p.second;
+        if (actH <= 0.0 || p.second > actH) { actH = p.second; hTime = p.first; }
+        if (actL <= 0.0 || p.second < actL) { actL = p.second; lTime = p.first; }
     }
 
     double curPrice = 0.0;
@@ -883,104 +876,323 @@ void ForecastService::fallbackLocal(const QString& source, const QString& tag) {
         return;
     }
 
-    m_lastResult.valid = true;
-    m_lastResult.predHigh = fr.predHigh;
-    m_lastResult.predLow = fr.predLow;
-    m_lastResult.predHighTimeWindow = normalizeTo24HourTime(QString::fromStdString(fr.predHighTimeWindow));
-    m_lastResult.predLowTimeWindow = normalizeTo24HourTime(QString::fromStdString(fr.predLowTimeWindow));
-    m_lastResult.scenario = QString::fromStdString(fr.scenario);
-    m_lastResult.keyCatalyst = QString::fromStdString(fr.keyCatalyst);
+    const goldsdk::MultiDayTrend& trend = fctx.multiDayTrend;
 
-    // 多日趋势过滤（复用 buildForecastContext 中的 OHLC 趋势与市场状态）
+    // 若为大模型临时网络/解析异常，且当日 45 分钟内已有有效推演未被突破，保持原区间与时段不剧烈跳变
+    const bool isTransientLlmError = tag.contains(QStringLiteral("异常"))
+                                     || tag.contains(QStringLiteral("失败"))
+                                     || tag.contains(QStringLiteral("无效"));
+    const QDateTime nowDt = QDateTime::currentDateTime();
+    if (isTransientLlmError
+        && m_lastResult.valid
+        && m_lastResult.timestamp.date() == QDate::currentDate()
+        && m_lastResult.timestamp.secsTo(nowDt) <= 2700
+        && (actH <= 0.0 || actH <= m_lastResult.predHigh + 0.10)
+        && (actL <= 0.0 || actL >= m_lastResult.predLow - 0.10)) {
+        m_lastResult.highAlreadyInProb = fr.highAlreadyInProb;
+        m_lastResult.lowAlreadyInProb = fr.lowAlreadyInProb;
+        m_lastResult.remainingUpside = std::max(0.0, m_lastResult.predHigh - curPrice);
+        m_lastResult.peakWindowProb = fr.peakWindowProb;
+        if (trend.valid) {
+            m_lastResult.multiDayBias = QString::fromUtf8(trend.label());
+        }
+        goldsdk::PatternConfig pcfg;
+        pcfg.feeRate = (src == QStringLiteral("gj") || src == QStringLiteral("xau")) ? 0.0 : AppSettings::instance().feeRate();
+        pcfg.highAlreadyInProb = m_lastResult.highAlreadyInProb;
+        pcfg.lowAlreadyInProb = m_lastResult.lowAlreadyInProb;
+        pcfg.predHigh = m_lastResult.predHigh;
+        pcfg.predLow = m_lastResult.predLow;
+        pcfg.atr = atr;
+        pcfg.multiDayBias = trend.valid ? trend.bias : goldsdk::TrendBias::Range;
+        const auto pat = goldsdk::ForecastEngine::identifyPattern(pts, pcfg);
+        if (pat.valid) {
+            m_lastResult.patternName = QString::fromStdString(pat.name);
+            m_lastResult.patternBias = QString::fromStdString(pat.bias);
+            m_lastResult.patternStrategy = QString::fromStdString(pat.strategy);
+            m_lastResult.patternResistance = pat.resistance;
+            m_lastResult.patternSupport = pat.support;
+            m_lastResult.patternBreakoutTarget = pat.breakoutTarget;
+            m_lastResult.patternFib50 = pat.fib50;
+            m_lastResult.patternFib618 = pat.fib618;
+            m_lastResult.patternRrr = pat.rrr;
+            m_lastResult.patternNetReward = pat.netReward;
+            m_lastResult.patternNetRisk = pat.netRisk;
+            m_lastResult.patternTrailingStop = pat.atrTrailingStop;
+        }
+        Logger::info(QStringLiteral("ForecastService: transient LLM error, keeping recent valid forecast high=%1 (%2)")
+                         .arg(m_lastResult.predHigh, 0, 'f', 2)
+                         .arg(m_lastResult.predHighTimeWindow));
+        emit forecastUpdated(m_lastResult);
+        return;
+    }
+
+    const ForecastResult prevSnapshot = m_lastResult;
+    ForecastResult nextRes;
+    nextRes.valid = true;
+    nextRes.predHigh = fr.predHigh;
+    nextRes.predLow = fr.predLow;
+    nextRes.predHighTimeWindow = normalizeTo24HourTime(QString::fromStdString(fr.predHighTimeWindow));
+    nextRes.predLowTimeWindow = normalizeTo24HourTime(QString::fromStdString(fr.predLowTimeWindow));
+    nextRes.scenario = QString::fromStdString(fr.scenario);
+    nextRes.keyCatalyst = QString::fromStdString(fr.keyCatalyst);
+
     QString multiBias = tr("震荡");
     bool allowLong = true;
-    const goldsdk::MultiDayTrend& trend = fctx.multiDayTrend;
     if (trend.valid) {
         multiBias = QString::fromUtf8(trend.label());
         allowLong = trend.allowLongBias();
         const QString regimeTag = QString::fromUtf8(goldsdk::MultiDayTrend::regimeLabel(trend.regime));
         if (!allowLong) {
-            m_lastResult.scenario = tr("多日%1[%2]·不追高，以观望或保护利润为主；%3")
-                                        .arg(multiBias, regimeTag, m_lastResult.scenario);
+            nextRes.scenario = tr("多日%1[%2]·不追高，以观望或保护利润为主；%3")
+                                   .arg(multiBias, regimeTag, nextRes.scenario);
         } else {
-            m_lastResult.scenario = tr("多日%1[%2]·可顺势关注高点窗口；%3")
-                                        .arg(multiBias, regimeTag, m_lastResult.scenario);
+            nextRes.scenario = tr("多日%1[%2]·可顺势关注高点窗口；%3")
+                                   .arg(multiBias, regimeTag, nextRes.scenario);
         }
     }
 
-    m_lastResult.bias = allowLong
-                            ? ((fr.predHigh - actH > actL - fr.predLow) ? tr("偏多") : tr("震荡"))
-                            : tr("偏空");
-    m_lastResult.confidence = fr.confidence > 0.0 ? fr.confidence : 0.65;
-    m_lastResult.highAlreadyInProb = fr.highAlreadyInProb;
-    m_lastResult.lowAlreadyInProb = fr.lowAlreadyInProb;
-    m_lastResult.remainingUpside = fr.remainingUpside;
-    m_lastResult.peakWindowProb = fr.peakWindowProb;
-    m_lastResult.multiDayBias = multiBias;
-    m_lastResult.modeTag = tag;
-    m_lastResult.timestamp = QDateTime::currentDateTime();
+    nextRes.bias = allowLong
+                       ? ((fr.predHigh - actH > actL - fr.predLow) ? tr("偏多") : tr("震荡"))
+                       : tr("偏空");
+    nextRes.confidence = fr.confidence > 0.0 ? fr.confidence : 0.65;
+    nextRes.highAlreadyInProb = fr.highAlreadyInProb;
+    nextRes.lowAlreadyInProb = fr.lowAlreadyInProb;
+    nextRes.remainingUpside = fr.remainingUpside;
+    nextRes.peakWindowProb = fr.peakWindowProb;
+    nextRes.multiDayBias = multiBias;
+    nextRes.modeTag = tag;
+    nextRes.timestamp = nowDt;
 
     const auto impact = SentimentService::instance().recentMarketImpact(6);
     if (impact.hasImpact) {
         if (impact.bias == QStringLiteral("bullish")) {
-            m_lastResult.keyCatalyst = QStringLiteral("🟢【利多消息驱动】%1 (%2)")
-                                           .arg(impact.topTitle,
-                                                impact.topTime.isValid() ? impact.topTime.toString(QStringLiteral("HH:mm")) : QStringLiteral("近期"));
-            m_lastResult.scenario = tr("利多消息驱动·注意阻力位突破；%1").arg(m_lastResult.scenario);
-            m_lastResult.bias = tr("偏多(利多驱动)");
-            m_lastResult.remainingUpside = qMax(m_lastResult.remainingUpside, 1.2);
+            nextRes.keyCatalyst = QStringLiteral("🟢【利多消息驱动】%1 (%2)")
+                                      .arg(impact.topTitle,
+                                           impact.topTime.isValid() ? impact.topTime.toString(QStringLiteral("HH:mm")) : QStringLiteral("近期"));
+            nextRes.scenario = tr("利多消息驱动·注意阻力位突破；%1").arg(nextRes.scenario);
+            nextRes.bias = tr("偏多(利多驱动)");
+            nextRes.remainingUpside = qMax(nextRes.remainingUpside, 1.2);
         } else if (impact.bias == QStringLiteral("bearish")) {
-            m_lastResult.keyCatalyst = QStringLiteral("🔴【利空消息驱动】%1 (%2)")
-                                           .arg(impact.topTitle,
-                                                impact.topTime.isValid() ? impact.topTime.toString(QStringLiteral("HH:mm")) : QStringLiteral("近期"));
-            m_lastResult.scenario = tr("利空消息承压·注意防守回落；%1").arg(m_lastResult.scenario);
-            m_lastResult.bias = tr("偏空(利空承压)");
-            m_lastResult.highAlreadyInProb = qMax(m_lastResult.highAlreadyInProb, 0.70);
+            nextRes.keyCatalyst = QStringLiteral("🔴【利空消息驱动】%1 (%2)")
+                                      .arg(impact.topTitle,
+                                           impact.topTime.isValid() ? impact.topTime.toString(QStringLiteral("HH:mm")) : QStringLiteral("近期"));
+            nextRes.scenario = tr("利空消息承压·注意防守回落；%1").arg(nextRes.scenario);
+            nextRes.bias = tr("偏空(利空承压)");
+            nextRes.highAlreadyInProb = qMax(nextRes.highAlreadyInProb, 0.70);
         }
     }
-    m_lastResult.brief = m_lastResult.scenario;
+    nextRes.brief = nextRes.scenario;
+
+    ForecastLocalSnapshot snap;
+    snap.predHigh = fr.predHigh;
+    snap.predLow = fr.predLow;
+    snap.predHighTimeWindow = nextRes.predHighTimeWindow;
+    snap.predLowTimeWindow = nextRes.predLowTimeWindow;
+    snap.highAlreadyInProb = fr.highAlreadyInProb;
+    snap.lowAlreadyInProb = fr.lowAlreadyInProb;
+    snap.peakWindowProb = fr.peakWindowProb;
+
+    stabilizeAndEnsureConsistency(nextRes, actH, actL, hTime, lTime, curPrice, atr, true, &snap);
 
     goldsdk::PatternConfig pcfg;
     pcfg.feeRate = (src == QStringLiteral("gj") || src == QStringLiteral("xau")) ? 0.0 : AppSettings::instance().feeRate();
-    pcfg.highAlreadyInProb = fr.highAlreadyInProb;
-    pcfg.lowAlreadyInProb = fr.lowAlreadyInProb;
-    pcfg.predHigh = fr.predHigh;
-    pcfg.predLow = fr.predLow;
+    pcfg.highAlreadyInProb = nextRes.highAlreadyInProb;
+    pcfg.lowAlreadyInProb = nextRes.lowAlreadyInProb;
+    pcfg.predHigh = nextRes.predHigh;
+    pcfg.predLow = nextRes.predLow;
     pcfg.atr = atr;
     pcfg.multiDayBias = trend.valid ? trend.bias : goldsdk::TrendBias::Range;
     const auto pat = goldsdk::ForecastEngine::identifyPattern(pts, pcfg);
     if (pat.valid) {
-        m_lastResult.patternName = QString::fromStdString(pat.name);
-        m_lastResult.patternBias = QString::fromStdString(pat.bias);
-        m_lastResult.patternStrategy = QString::fromStdString(pat.strategy);
-        m_lastResult.patternResistance = pat.resistance;
-        m_lastResult.patternSupport = pat.support;
-        m_lastResult.patternBreakoutTarget = pat.breakoutTarget;
-        m_lastResult.patternFib50 = pat.fib50;
-        m_lastResult.patternFib618 = pat.fib618;
-        m_lastResult.patternRrr = pat.rrr;
-        m_lastResult.patternNetReward = pat.netReward;
-        m_lastResult.patternNetRisk = pat.netRisk;
-        m_lastResult.patternTrailingStop = pat.atrTrailingStop;
+        nextRes.patternName = QString::fromStdString(pat.name);
+        nextRes.patternBias = QString::fromStdString(pat.bias);
+        nextRes.patternStrategy = QString::fromStdString(pat.strategy);
+        nextRes.patternResistance = pat.resistance;
+        nextRes.patternSupport = pat.support;
+        nextRes.patternBreakoutTarget = pat.breakoutTarget;
+        nextRes.patternFib50 = pat.fib50;
+        nextRes.patternFib618 = pat.fib618;
+        nextRes.patternRrr = pat.rrr;
+        nextRes.patternNetReward = pat.netReward;
+        nextRes.patternNetRisk = pat.netRisk;
+        nextRes.patternTrailingStop = pat.atrTrailingStop;
     }
 
-    const int horizonSec = eodHorizonSeconds(src, m_lastResult.timestamp);
-    ExtremeDatabase::instance().insertForecastLog(
-        m_lastResult.timestamp, src, m_lastResult.modeTag,
-        m_lastResult.predHigh, m_lastResult.predLow,
-        curPrice,
-        m_lastResult.brief,
-        m_lastResult.predHighTimeWindow,
-        m_lastResult.predLowTimeWindow,
-        m_lastResult.keyCatalyst,
-        horizonSec);
+    m_lastResult = nextRes;
 
-    ForecastTracker::instance().recordDayRange(
-        m_lastResult.timestamp, horizonSec, m_lastResult.predHigh, m_lastResult.predLow, m_lastResult.modeTag);
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const int horizonSec = eodHorizonSeconds(src, m_lastResult.timestamp);
+    if (shouldPersistLog(prevSnapshot, m_lastResult, nowMs)) {
+        ExtremeDatabase::instance().insertForecastLog(
+            m_lastResult.timestamp, src, m_lastResult.modeTag,
+            m_lastResult.predHigh, m_lastResult.predLow,
+            curPrice,
+            m_lastResult.brief,
+            m_lastResult.predHighTimeWindow,
+            m_lastResult.predLowTimeWindow,
+            m_lastResult.keyCatalyst,
+            horizonSec);
+
+        ForecastTracker::instance().recordDayRange(
+            m_lastResult.timestamp, horizonSec, m_lastResult.predHigh, m_lastResult.predLow, m_lastResult.modeTag);
+        m_lastLoggedMs = nowMs;
+    }
 
     Logger::info(QStringLiteral("ForecastService: local forecast ready high=%1 (%2) low=%3 (%4)")
-                     .arg(fr.predHigh, 0, 'f', 2).arg(m_lastResult.predHighTimeWindow)
-                     .arg(fr.predLow, 0, 'f', 2).arg(m_lastResult.predLowTimeWindow));
+                     .arg(m_lastResult.predHigh, 0, 'f', 2).arg(m_lastResult.predHighTimeWindow)
+                     .arg(m_lastResult.predLow, 0, 'f', 2).arg(m_lastResult.predLowTimeWindow));
 
     emit forecastUpdated(m_lastResult);
+}
+
+void ForecastService::ensureSeededFromDb(const QString& source) {
+    if (m_lastResult.valid && m_lastResult.timestamp.date() == QDate::currentDate() && m_currentSource == source)
+        return;
+    if (!ExtremeDatabase::instance().isOpen())
+        return;
+    const auto logs = ExtremeDatabase::instance().loadForecastLogsForDay(QDate::currentDate(), source);
+    if (logs.isEmpty())
+        return;
+
+    const ForecastLogEntry* chosen = &logs.last();
+    for (int i = logs.size() - 1; i >= 0; --i) {
+        const auto& e = logs.at(i);
+        if (e.mode.contains(QStringLiteral("大模型")) && !e.mode.contains(QStringLiteral("异常"))
+            && e.madeAt.secsTo(logs.last().madeAt) <= 2700) {
+            chosen = &e;
+            break;
+        }
+    }
+
+    m_lastResult = ForecastResult{};
+    m_lastResult.valid = true;
+    m_lastResult.predHigh = chosen->predHigh;
+    m_lastResult.predLow = chosen->predLow;
+    m_lastResult.predHighTimeWindow = normalizeTo24HourTime(chosen->predHighTime);
+    m_lastResult.predLowTimeWindow = normalizeTo24HourTime(chosen->predLowTime);
+    m_lastResult.keyCatalyst = chosen->catalyst;
+    m_lastResult.brief = chosen->brief;
+    m_lastResult.scenario = chosen->brief;
+    m_lastResult.modeTag = chosen->mode;
+    m_lastResult.timestamp = chosen->madeAt.isValid() ? chosen->madeAt : QDateTime::currentDateTime();
+    m_lastLoggedMs = logs.last().madeAt.isValid() ? logs.last().madeAt.toMSecsSinceEpoch() : 0;
+    if (m_currentSource.isEmpty())
+        m_currentSource = source;
+}
+
+void ForecastService::stabilizeAndEnsureConsistency(ForecastResult& next,
+                                                    double actH,
+                                                    double actL,
+                                                    const QDateTime& actHTime,
+                                                    const QDateTime& actLTime,
+                                                    double curPrice,
+                                                    double atr,
+                                                    bool hasLocalFr,
+                                                    const ForecastLocalSnapshot* localSnap) {
+    const ForecastResult& prev = m_lastResult;
+    const bool hasPrevToday = prev.valid
+                              && prev.timestamp.date() == QDate::currentDate()
+                              && prev.predHigh > 0.0
+                              && prev.predLow > 0.0;
+
+    const double refPx = curPrice > 0.0 ? curPrice : next.predHigh;
+    const double effAtr = (atr > 0.1) ? atr : (refPx > 1000.0 ? 25.0 : 5.0);
+    const double highGapTol = qMax(1.2, effAtr * 0.12);
+    const double minGap = qMax(refPx * 0.0008, 0.15);
+
+    if (hasPrevToday) {
+        if (actH > prev.predHigh) {
+            next.predHigh = qMax(actH + minGap * 0.5, next.predHigh);
+        } else {
+            next.predHigh = qRound((prev.predHigh * 0.68 + next.predHigh * 0.32) * 100.0) / 100.0;
+        }
+        if (actL > 0.0 && actL < prev.predLow) {
+            next.predLow = qMin(actL - minGap * 0.5, next.predLow);
+        } else {
+            next.predLow = qRound((prev.predLow * 0.68 + next.predLow * 0.32) * 100.0) / 100.0;
+        }
+    }
+
+    if (actH > 0.0) next.predHigh = qMax(next.predHigh, actH);
+    if (actL > 0.0) next.predLow  = qMin(next.predLow, actL);
+    if (next.predHigh < next.predLow) qSwap(next.predHigh, next.predLow);
+
+    const QTime nowT = QTime::currentTime();
+    const qint64 secsSincePrev = hasPrevToday ? prev.timestamp.secsTo(QDateTime::currentDateTime()) : 999999;
+
+    // 1) 高点时段一致性与防抖滞回
+    const bool newEstHigh = isWindowEstablished(next.predHighTimeWindow);
+    const bool oldEstHigh = hasPrevToday && isWindowEstablished(prev.predHighTimeWindow);
+    const double highProb = hasLocalFr && localSnap ? localSnap->highAlreadyInProb : next.highAlreadyInProb;
+    const QString fallbackFutureHigh = (hasLocalFr && localSnap && !localSnap->predHighTimeWindow.isEmpty()
+                                        && !isWindowEstablished(localSnap->predHighTimeWindow))
+                                           ? localSnap->predHighTimeWindow
+                                           : QStringLiteral("20:30 - 22:30 (美盘主浪)");
+
+    QTime prevHStart, prevHEnd;
+    const bool prevHighIsFuture = hasPrevToday && !oldEstHigh
+                                  && parseTimeWindowRange(prev.predHighTimeWindow, prevHStart, prevHEnd)
+                                  && (prevHEnd > nowT.addSecs(600));
+
+    if (newEstHigh) {
+        if (actH > 0.0 && next.predHigh > actH + highGapTol) {
+            // 预高仍显著高于今高，禁止输出“高点已确立”造成逻辑矛盾
+            next.predHighTimeWindow = prevHighIsFuture ? prev.predHighTimeWindow : fallbackFutureHigh;
+        } else if (nowT.hour() < 15 && highProb < 0.55 && prevHighIsFuture && (actH - curPrice < qMax(4.0, effAtr * 0.35))) {
+            // 亚盘早段欧/美盘未开，避免在缺乏足够回撤时从未来高点窗轻率切换为“已确立”
+            next.predHighTimeWindow = prev.predHighTimeWindow;
+        } else if (actHTime.isValid()) {
+            next.predHighTimeWindow = QStringLiteral("已于%1确立").arg(actHTime.toString(QStringLiteral("HH:mm")));
+        }
+    } else {
+        if (oldEstHigh && actH > 0.0 && curPrice < actH - qMax(1.5, effAtr * 0.12)
+            && actH <= prev.predHigh && next.predHigh <= actH + highGapTol * 1.5) {
+            next.predHighTimeWindow = prev.predHighTimeWindow;
+        } else if (prevHighIsFuture && secsSincePrev <= 2700 && actH <= prev.predHigh) {
+            next.predHighTimeWindow = prev.predHighTimeWindow;
+        }
+    }
+
+    // 2) 低点时段一致性与防抖滞回
+    const bool newEstLow = isWindowEstablished(next.predLowTimeWindow);
+    const bool oldEstLow = hasPrevToday && isWindowEstablished(prev.predLowTimeWindow);
+    const QString fallbackFutureLow = (hasLocalFr && localSnap && !localSnap->predLowTimeWindow.isEmpty()
+                                       && !isWindowEstablished(localSnap->predLowTimeWindow))
+                                          ? localSnap->predLowTimeWindow
+                                          : QStringLiteral("15:00 - 16:30 (欧盘探底)");
+    QTime prevLStart, prevLEnd;
+    const bool prevLowIsFuture = hasPrevToday && !oldEstLow
+                                 && parseTimeWindowRange(prev.predLowTimeWindow, prevLStart, prevLEnd)
+                                 && (prevLEnd > nowT.addSecs(600));
+
+    if (newEstLow) {
+        if (actL > 0.0 && next.predLow < actL - highGapTol) {
+            next.predLowTimeWindow = prevLowIsFuture ? prev.predLowTimeWindow : fallbackFutureLow;
+        } else if (actLTime.isValid()) {
+            next.predLowTimeWindow = QStringLiteral("已于%1确立").arg(actLTime.toString(QStringLiteral("HH:mm")));
+        }
+    } else {
+        if (oldEstLow && actL > 0.0 && curPrice > actL + qMax(1.5, effAtr * 0.12)
+            && actL >= prev.predLow && next.predLow >= actL - highGapTol * 1.5) {
+            next.predLowTimeWindow = prev.predLowTimeWindow;
+        } else if (prevLowIsFuture && secsSincePrev <= 2700 && (actL <= 0.0 || actL >= prev.predLow)) {
+            next.predLowTimeWindow = prev.predLowTimeWindow;
+        }
+    }
+
+    next.remainingUpside = (curPrice > 0.0) ? qMax(0.0, next.predHigh - curPrice) : next.remainingUpside;
+}
+
+bool ForecastService::shouldPersistLog(const ForecastResult& prev, const ForecastResult& next, qint64 nowMs) const {
+    if (!prev.valid || prev.timestamp.date() != QDate::currentDate() || m_lastLoggedMs <= 0)
+        return true;
+    if ((nowMs - m_lastLoggedMs) >= 1200000LL) // 至少每 20 分钟记一条基准日志
+        return true;
+    if (qAbs(next.predHigh - prev.predHigh) >= 0.30 || qAbs(next.predLow - prev.predLow) >= 0.30)
+        return true;
+    if (next.predHighTimeWindow != prev.predHighTimeWindow || next.predLowTimeWindow != prev.predLowTimeWindow)
+        return true;
+    if (next.bias != prev.bias)
+        return true;
+    return false;
 }

@@ -31,17 +31,27 @@ Window {
 
     property var cachedAmpData: null
     property string rootSavedModel: ""
+    property bool isSyncingAi: false
 
-    property var aiProviders: [
-        { id: "deepseek", name: "DeepSeek (深度求索)", placeholder: "sk-...", defaultModels: ["deepseek-chat", "deepseek-reasoner"] },
-        { id: "glm",      name: "智谱 GLM (BigModel)", placeholder: "api_key.id", defaultModels: ["glm-4-plus", "glm-4-flash", "glm-4-long", "glm-4v-plus", "glm-3-turbo"] },
-        { id: "qwen",     name: "通义千问 (Qwen/百炼)", placeholder: "sk-...", defaultModels: ["qwen-max", "qwen-plus", "qwen-turbo", "qwen-long"] },
-        { id: "moonshot", name: "月之暗面 (Moonshot Kimi)", placeholder: "sk-...", defaultModels: ["moonshot-v1-8k", "moonshot-v1-32k", "moonshot-v1-128k"] },
-        { id: "xai",      name: "xAI (Grok)", placeholder: "xai-...", defaultModels: ["grok-2-latest", "grok-2", "grok-beta", "grok-vision-beta"] },
-        { id: "gemini",   name: "Google Gemini", placeholder: "AIzaSy...", defaultModels: ["gemini-flash-latest", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-pro-latest", "gemini-1.5-flash"] },
-        { id: "openai",   name: "OpenAI (ChatGPT)", placeholder: "sk-...", defaultModels: ["gpt-4o", "gpt-4o-mini", "o1", "o1-mini", "gpt-4-turbo"] },
-        { id: "custom",   name: "自定义 (OpenAI 兼容)", placeholder: "sk-...", defaultModels: ["deepseek-chat", "glm-4-flash", "gpt-4o-mini"] }
+    property var fallbackProviders: [
+        { id: "deepseek", name: "DeepSeek (深度求索)", placeholder: "sk-...", defaultEndpoint: "https://api.deepseek.com/chat/completions", defaultModels: ["deepseek-chat", "deepseek-reasoner"] },
+        { id: "glm",      name: "智谱 GLM (BigModel)", placeholder: "api_key.id", defaultEndpoint: "https://open.bigmodel.cn/api/paas/v4/chat/completions", defaultModels: ["glm-4-plus", "glm-4-flash", "glm-4-long", "glm-4v-plus", "glm-3-turbo"] },
+        { id: "qwen",     name: "通义千问 (Qwen/百炼)", placeholder: "sk-...", defaultEndpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions", defaultModels: ["qwen-max", "qwen-plus", "qwen-turbo", "qwen-long"] },
+        { id: "moonshot", name: "月之暗面 (Moonshot Kimi)", placeholder: "sk-...", defaultEndpoint: "https://api.moonshot.cn/v1/chat/completions", defaultModels: ["moonshot-v1-8k", "moonshot-v1-32k", "moonshot-v1-128k", "kimi-k2.5"] },
+        { id: "nvidia",   name: "NVIDIA NIM (Kimi 3 等)", placeholder: "nvapi-...", defaultEndpoint: "https://integrate.api.nvidia.com/v1/chat/completions", defaultModels: ["moonshotai/kimi-k3.1-pro", "moonshotai/kimi-k2.5", "deepseek-ai/deepseek-r1", "qwen/qwen3-235b-a22b"] },
+        { id: "xai",      name: "xAI (Grok)", placeholder: "xai-...", defaultEndpoint: "https://api.x.ai/v1/chat/completions", defaultModels: ["grok-2-latest", "grok-2", "grok-beta", "grok-vision-beta"] },
+        { id: "gemini",   name: "Google Gemini", placeholder: "AIzaSy...", defaultEndpoint: "https://generativelanguage.googleapis.com", defaultModels: ["gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-pro-latest"] },
+        { id: "openai",   name: "OpenAI (ChatGPT)", placeholder: "sk-...", defaultEndpoint: "https://api.openai.com/v1/chat/completions", defaultModels: ["gpt-4o", "gpt-4o-mini", "o1", "o1-mini", "gpt-4-turbo"] },
+        { id: "custom",   name: "自定义 (OpenAI 兼容端点)", placeholder: "sk-... / nvapi-...", defaultEndpoint: "", defaultModels: ["moonshotai/kimi-k3.1-pro", "deepseek-chat", "glm-4-flash", "gpt-4o-mini"] }
     ]
+    property var aiProviders: (typeof bridge !== "undefined" && bridge && bridge.aiProviderOptions) ? bridge.aiProviderOptions() : fallbackProviders
+
+    function getProviderSpec(provIdx) {
+        if (provIdx >= 0 && provIdx < aiProviders.length) {
+            return aiProviders[provIdx];
+        }
+        return aiProviders[0];
+    }
 
     function getProviderIndexById(providerId) {
         if (!providerId) return 0;
@@ -54,10 +64,14 @@ Window {
     }
 
     function defaultModelsForProvider(provIdx) {
-        if (provIdx >= 0 && provIdx < aiProviders.length) {
-            return aiProviders[provIdx].defaultModels;
-        }
-        return aiProviders[0].defaultModels;
+        var spec = getProviderSpec(provIdx);
+        return (spec && spec.defaultModels) ? spec.defaultModels : [];
+    }
+
+    function currentModelText() {
+        if (!comboModelName) return "";
+        var txt = comboModelName.editable ? comboModelName.editText : comboModelName.currentText;
+        return txt ? txt.trim() : "";
     }
 
     function setModelComboSelection(modelName) {
@@ -75,11 +89,16 @@ Window {
         }
         if (foundIdx >= 0) {
             comboModelName.currentIndex = foundIdx
+            comboModelName.editText = mList[foundIdx]
         } else if (modelName && modelName.length > 0) {
             var arr = Array.from(mList)
             arr.unshift(modelName)
             comboModelName.model = arr
             comboModelName.currentIndex = 0
+            comboModelName.editText = modelName
+        } else {
+            comboModelName.currentIndex = 0
+            comboModelName.editText = (mList && mList.length > 0) ? mList[0] : ""
         }
     }
 
@@ -213,20 +232,28 @@ Window {
     component DarkComboBox: ComboBox {
         id: dcombo
         font.pixelSize: 12
-        contentItem: Text {
+        selectTextByMouse: true
+        contentItem: TextField {
             leftPadding: 10
-            rightPadding: dcombo.indicator.width + dcombo.spacing
-            text: dcombo.displayText
+            rightPadding: dcombo.indicator ? (dcombo.indicator.width + dcombo.spacing) : 20
+            text: dcombo.editable ? dcombo.editText : dcombo.displayText
+            enabled: dcombo.editable
+            autoScroll: dcombo.editable
+            readOnly: dcombo.down
+            selectByMouse: true
+            clip: true
             font: dcombo.font
             color: "#E6E6E6"
+            selectionColor: "#2D68C4"
+            selectedTextColor: "#FFFFFF"
             verticalAlignment: Text.AlignVCenter
-            elide: Text.ElideRight
+            background: Item {}
         }
         background: Rectangle {
             implicitWidth: 180
             implicitHeight: 32
             color: "#121216"
-            border.color: dcombo.activeFocus ? "#40A9FF" : "#30303D"
+            border.color: (dcombo.activeFocus || (dcombo.contentItem && dcombo.contentItem.activeFocus)) ? "#40A9FF" : "#30303D"
             border.width: 1
             radius: 4
         }
@@ -300,8 +327,8 @@ Window {
 
         function onModelsLoaded(models) {
             if (models && models.length > 0) {
+                var cur = currentModelText() || rootSavedModel || ""
                 comboModelName.model = models
-                var cur = rootSavedModel || ""
                 var found = -1
                 for (var i = 0; i < models.length; ++i) {
                     if (models[i] === cur) {
@@ -309,8 +336,14 @@ Window {
                         break
                     }
                 }
-                comboModelName.currentIndex = (found >= 0) ? found : 0
-                lblModelStatus.text = "✅ 成功拉取 " + models.length + " 个可用模型，请在下拉菜单中点选"
+                if (found >= 0) {
+                    comboModelName.currentIndex = found
+                    comboModelName.editText = models[found]
+                } else {
+                    comboModelName.currentIndex = 0
+                    comboModelName.editText = cur.length > 0 ? cur : models[0]
+                }
+                lblModelStatus.text = "✅ 成功拉取 " + models.length + " 个可用模型，请在下拉菜单中点选或直接编辑"
                 lblModelStatus.color = "#52C41A"
             } else {
                 lblModelStatus.text = "⚠️ 未解析到可用模型列表"
@@ -330,9 +363,29 @@ Window {
             lblModelStatus.color = success ? "#52C41A" : "#FF4D4F"
         }
 
+        function onAiSettingsChanged() {
+            syncAiFromBridge()
+        }
+
         function onPriceChanged() {
             updatePositionProfit()
         }
+    }
+
+    function syncAiFromBridge() {
+        if (!bridge) return
+        var s = bridge.getAllSettings()
+        root.isSyncingAi = true
+        comboForecastEngine.currentIndex = s.forecastOnline ? 1 : 0
+        spinForecastInterval.value = s.forecastIntervalSec || 300
+        var pIdx = getProviderIndexById(s.llmProvider)
+        comboProvider.currentIndex = pIdx
+        txtCustomEndpoint.text = s.customEndpoint || ""
+        txtApiKey.text = s.xaiApiKey || ""
+        rootSavedModel = s.xaiModel || ""
+        comboModelName.model = defaultModelsForProvider(pIdx)
+        setModelComboSelection(s.xaiModel || defaultModelsForProvider(pIdx)[0])
+        root.isSyncingAi = false
     }
 
     Component.onCompleted: {
@@ -379,15 +432,8 @@ Window {
         txtPlanSell.text = (s.planSellPrice && s.planSellPrice > 0) ? Number(s.planSellPrice).toFixed(2) : "0"
         txtPlanInvalid.text = (s.planInvalidPrice && s.planInvalidPrice > 0) ? Number(s.planInvalidPrice).toFixed(2) : "0"
 
-        // 3. AI价格预测
-        comboForecastEngine.currentIndex = s.forecastOnline ? 1 : 0
-        spinForecastInterval.value = s.forecastIntervalSec || 300
-        var pIdx = getProviderIndexById(s.llmProvider)
-        comboProvider.currentIndex = pIdx
-        txtApiKey.text = s.xaiApiKey || ""
-        rootSavedModel = s.xaiModel || ""
-        comboModelName.model = defaultModelsForProvider(pIdx)
-        setModelComboSelection(s.xaiModel || defaultModelsForProvider(pIdx)[0])
+        // 3. AI价格预测与全局模型配置
+        syncAiFromBridge()
 
         // 4. 持仓与报告
         txtPositionGrams.text = (s.positionGrams && s.positionGrams > 0) ? Number(s.positionGrams).toFixed(2) : ""
@@ -449,13 +495,14 @@ Window {
         m["planSellPrice"] = parseFloat(txtPlanSell.text) || 0.0
         m["planInvalidPrice"] = parseFloat(txtPlanInvalid.text) || 0.0
 
-        // 3. AI价格预测
+        // 3. AI价格预测与全局模型配置
         m["forecastOnline"] = (comboForecastEngine.currentIndex === 1)
         m["forecastIntervalSec"] = spinForecastInterval.value
-        var curProv = (comboProvider.currentIndex >= 0 && comboProvider.currentIndex < aiProviders.length) ? aiProviders[comboProvider.currentIndex].id : "deepseek"
+        var curProv = getProviderSpec(comboProvider.currentIndex).id
         m["llmProvider"] = curProv
+        m["customEndpoint"] = txtCustomEndpoint.text.trim()
         m["xaiApiKey"] = txtApiKey.text.trim()
-        m["xaiModel"] = comboModelName.currentText ? comboModelName.currentText.trim() : ""
+        m["xaiModel"] = currentModelText()
 
         // 4. 持仓与报告
         m["positionGrams"] = parseFloat(txtPositionGrams.text) || 0.0
@@ -485,11 +532,22 @@ Window {
         var cost = parseFloat(txtPositionCost.text) || 0.0
         var curPrice = bridge ? bridge.price : 0.0
         if (grams > 0 && cost > 0 && curPrice > 0) {
+            var srcKey = (comboSource.currentIndex >= 0 && comboSource.currentIndex < sourceKeys.length) ? sourceKeys[comboSource.currentIndex] : ""
+            var feeRate = (bridge && bridge.effectiveFeeRate) ? bridge.effectiveFeeRate(srcKey) : 0.0
             var totalCost = grams * cost
             var curVal = grams * curPrice
-            var profit = curVal - totalCost
+            var sellFee = curVal * feeRate
+            var profit = curVal - sellFee - totalCost
+            if (Math.abs(profit) < 1e-6) profit = 0.0
             var pct = (profit / totalCost) * 100.0
-            lblProfitCalc.text = "持仓市值: ¥" + curVal.toFixed(2) + " | 浮动盈亏: " + (profit >= 0 ? "+" : "") + profit.toFixed(2) + " (" + (profit >= 0 ? "+" : "") + pct.toFixed(2) + "%)"
+            if (Math.abs(pct) < 1e-8) pct = 0.0
+            var sign = profit >= 0 ? "+" : ""
+            if (feeRate > 0) {
+                var feePctText = Number((feeRate * 100.0).toFixed(4))
+                lblProfitCalc.text = "持仓市值: ¥" + curVal.toFixed(2) + " | 扣费净盈亏(扣" + feePctText + "%费 ¥" + sellFee.toFixed(2) + "): " + sign + profit.toFixed(2) + " (" + sign + pct.toFixed(2) + "%)"
+            } else {
+                lblProfitCalc.text = "持仓市值: ¥" + curVal.toFixed(2) + " | 浮动盈亏: " + sign + profit.toFixed(2) + " (" + sign + pct.toFixed(2) + "%)"
+            }
             lblProfitCalc.color = profit >= 0 ? "#FF4D4F" : "#52C41A"
         } else {
             lblProfitCalc.text = "💡 输入持仓克数与成本单价后自动核算市值与盈亏情况"
@@ -743,6 +801,7 @@ Window {
                                     id: comboSource
                                     Layout.fillWidth: true
                                     model: sourceLabels
+                                    onCurrentIndexChanged: updatePositionProfit()
                                 }
                             }
 
@@ -1165,7 +1224,7 @@ Window {
                                 DarkComboBox {
                                     id: comboForecastEngine
                                     Layout.fillWidth: true
-                                    model: ["本地轻量统计回归引擎 (零延时/免Key)", "云端大语言模型深度研判 (xAI / Gemini)"]
+                                    model: ["本地轻量统计回归引擎 (零延时/免Key)", "云端大语言模型深度研判 (使用下方全局AI模型配置)"]
                                 }
                             }
 
@@ -1193,7 +1252,7 @@ Window {
                         }
 
                         SettingCard {
-                            title: "云端大模型 API 配置 (仅在大模型预测模式下生效)"
+                            title: "云端大模型 API 配置 (全局共用：行情预测 / AI 问答 / Agent)"
                             icon: "🔑"
 
                             RowLayout {
@@ -1217,11 +1276,41 @@ Window {
                                         }
                                         return arr
                                     }
-                                    onCurrentIndexChanged: {
-                                        comboModelName.model = defaultModelsForProvider(currentIndex)
+                                    onActivated: function(idx) {
+                                        if (root.isSyncingAi) return
+                                        txtCustomEndpoint.text = ""
+                                        var dList = defaultModelsForProvider(idx)
+                                        comboModelName.model = dList
                                         comboModelName.currentIndex = 0
-                                        lblModelStatus.text = "已切换服务商为 " + root.aiProviders[currentIndex].name + "，请选择对应模型或在线拉取"
+                                        comboModelName.editText = (dList && dList.length > 0) ? dList[0] : ""
+                                        lblModelStatus.text = "已切换服务商为 " + getProviderSpec(idx).name + "，可选择/输入模型或在线拉取"
                                         lblModelStatus.color = "#8E8E9F"
+                                    }
+                                }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 12
+
+                                Text {
+                                    text: "兼容端点:"
+                                    color: "#A6A6B4"
+                                    font.pixelSize: 12
+                                    Layout.preferredWidth: 90
+                                }
+
+                                DarkTextField {
+                                    id: txtCustomEndpoint
+                                    Layout.fillWidth: true
+                                    placeholderText: {
+                                        var spec = getProviderSpec(comboProvider.currentIndex)
+                                        if (spec.id === "custom") {
+                                            return "必填 OpenAI 兼容端点，如 https://integrate.api.nvidia.com/v1/chat/completions"
+                                        } else if (spec.id === "gemini") {
+                                            return "可选 Gemini 反代域名，留空使用官方地址"
+                                        }
+                                        return "可选兼容端点，留空使用默认 (" + (spec.defaultEndpoint || "") + ")"
                                     }
                                 }
                             }
@@ -1241,9 +1330,10 @@ Window {
                                     id: txtApiKey
                                     Layout.fillWidth: true
                                     echoMode: chkShowKey.checked ? TextInput.Normal : TextInput.Password
-                                    placeholderText: (comboProvider.currentIndex >= 0 && comboProvider.currentIndex < root.aiProviders.length)
-                                        ? (root.aiProviders[comboProvider.currentIndex].name + " API Key (" + root.aiProviders[comboProvider.currentIndex].placeholder + ")")
-                                        : "API Key..."
+                                    placeholderText: {
+                                        var spec = getProviderSpec(comboProvider.currentIndex)
+                                        return spec.name + " API Key (" + (spec.placeholder || "sk-...") + ")"
+                                    }
                                 }
 
                                 DarkCheckBox {
@@ -1265,10 +1355,12 @@ Window {
 
                                 DarkComboBox {
                                     id: comboModelName
+                                    editable: true
                                     Layout.fillWidth: true
                                     model: defaultModelsForProvider(comboProvider.currentIndex)
                                     onActivated: {
-                                        lblModelStatus.text = "已选择模型: " + currentText + "，可点击「⚡ 测试连通性」检验此模型可用性"
+                                        comboModelName.editText = comboModelName.currentText
+                                        lblModelStatus.text = "已选择模型: " + currentModelText() + "，可点击「⚡ 测试连通性」检验此模型可用性"
                                         lblModelStatus.color = "#FFD04B"
                                     }
                                 }
@@ -1278,8 +1370,8 @@ Window {
                                     onClicked: {
                                         lblModelStatus.text = "正在拉取最新模型列表..."
                                         lblModelStatus.color = "#FFD04B"
-                                        var provId = (comboProvider.currentIndex >= 0 && comboProvider.currentIndex < root.aiProviders.length) ? root.aiProviders[comboProvider.currentIndex].id : "deepseek"
-                                        bridge.fetchModelList(provId, txtApiKey.text)
+                                        var provId = getProviderSpec(comboProvider.currentIndex).id
+                                        bridge.fetchModelList(provId, txtApiKey.text, txtCustomEndpoint.text)
                                     }
                                     contentItem: Text {
                                         text: parent.text
@@ -1298,8 +1390,8 @@ Window {
                                     id: btnTestAi
                                     text: "⚡ 测试连通性"
                                     onClicked: {
-                                        var provId = (comboProvider.currentIndex >= 0 && comboProvider.currentIndex < root.aiProviders.length) ? root.aiProviders[comboProvider.currentIndex].id : "deepseek"
-                                        var mName = comboModelName.currentText ? comboModelName.currentText.trim() : ""
+                                        var provId = getProviderSpec(comboProvider.currentIndex).id
+                                        var mName = currentModelText()
                                         if (!txtApiKey.text.trim()) {
                                             lblModelStatus.text = "❌ 请先填写 API Key"
                                             lblModelStatus.color = "#FF4D4F"
@@ -1309,7 +1401,7 @@ Window {
                                         btnTestAi.text = "⏳ 测试中..."
                                         lblModelStatus.text = "正在向服务商发起连通性测试 (模型: " + mName + ")..."
                                         lblModelStatus.color = "#FFD04B"
-                                        bridge.testAiConnection(provId, txtApiKey.text, mName)
+                                        bridge.testAiConnection(provId, txtApiKey.text, mName, txtCustomEndpoint.text)
                                     }
                                     contentItem: Text {
                                         text: parent.text
@@ -1328,19 +1420,21 @@ Window {
 
                             Text {
                                 id: lblModelStatus
-                                text: "支持选择或拉取可用模型。选择后可点击「⚡ 测试连通性」即时检验 API 联通状态及代理连通率。"
+                                text: "支持下拉选择、在线拉取或直接手输模型名。配置后可点击「⚡ 测试连通性」验证。"
                                 color: "#8E8E9F"
                                 font.pixelSize: 11
                                 Layout.fillWidth: true
                                 Layout.leftMargin: 102
+                                wrapMode: Text.Wrap
                             }
 
                             Text {
-                                text: "💡 海外模型 (Gemini/OpenAI) 需在「高级 - 网络代理」开启代理；国内模型 (DeepSeek/GLM/通义千问) 推荐直连。"
+                                text: "💡 支持 NVIDIA NIM / 各类 OpenAI 兼容端点（如 https://integrate.api.nvidia.com/v1/chat/completions，模型可填 moonshotai/kimi-k3.1-pro）；保存后同步生效于行情预测与 AI 问答。"
                                 color: "#6F7285"
                                 font.pixelSize: 10
                                 Layout.fillWidth: true
                                 Layout.leftMargin: 102
+                                wrapMode: Text.Wrap
                             }
                         }
                     }
@@ -1389,7 +1483,7 @@ Window {
 
                             Rectangle {
                                 Layout.fillWidth: true
-                                height: 36
+                                implicitHeight: Math.max(36, lblProfitCalc.implicitHeight + 14)
                                 radius: 4
                                 color: "#141419"
                                 border.color: "#252530"
@@ -1404,6 +1498,7 @@ Window {
                                         color: "#8E8E9F"
                                         font.pixelSize: 11
                                         font.bold: true
+                                        wrapMode: Text.WordWrap
                                         Layout.fillWidth: true
                                     }
                                 }

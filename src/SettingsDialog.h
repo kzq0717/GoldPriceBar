@@ -65,6 +65,8 @@ private:
     QLabel* m_forecastModeLabel = nullptr;
     QComboBox* m_providerCombo = nullptr;
     QLabel* m_providerLabel = nullptr;
+    QLineEdit* m_endpointEdit = nullptr;
+    QLabel* m_endpointLabel = nullptr;
     QLineEdit* m_apiKeyEdit = nullptr;
     QComboBox* m_modelCombo = nullptr;
     QLabel* m_apiKeyLabel = nullptr;

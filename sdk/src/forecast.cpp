@@ -933,9 +933,14 @@ DayRangeForecast ForecastEngine::dayRangeWithContext(const std::vector<IntradayP
         else                     out.predLowTimeWindow = "22:30 - 24:00 (美盘后程支撑)";
     }
 
-    // 6) 多因子非对称漂移 + 剩余预算融合区间预测（彻底修复原 up/down 死代码）
+    // 6) 多因子非对称漂移 + 剩余预算融合区间预测（降低微结构噪声漂移 + 处理隔夜跳空）
     const double minGap = std::max(lastPrice * 0.0008, 0.15);
-    const double basePrice = (ctx.prevClose > 0.0) ? ctx.prevClose : points.front().price;
+    const double openPx = (points.front().price > 0.0) ? points.front().price : lastPrice;
+    double basePrice = (ctx.prevClose > 0.0) ? ctx.prevClose : openPx;
+    if (ctx.prevClose > 0.0 && std::abs(openPx - ctx.prevClose) > std::max(minGap * 3.0, effAtrVal * 0.40)) {
+        // 隔夜已发生显著跳空时，日内中轴向今开收敛，避免昨日收盘价虚拉或虚压今日极值
+        basePrice = 0.25 * ctx.prevClose + 0.75 * openPx;
+    }
 
     double driftBias = 0.0;
     if (ctx.multiDayTrend.valid) {
@@ -946,7 +951,8 @@ DayRangeForecast ForecastEngine::dayRangeWithContext(const std::vector<IntradayP
         driftBias += std::clamp(gap * 8.0, -0.06, 0.06);
     }
     if (kf.valid) {
-        driftBias += std::clamp(kf.velocityZ * 0.02, -0.05, 0.05);
+        // 温和权重引入卡尔曼即时速度，避免高频 tick 晃动导致日极值同步反复漂移
+        driftBias += std::clamp(kf.velocityZ * 0.012, -0.03, 0.03);
     }
     if (std::abs(ctx.crossMarketLeadSignal) > 0.1) {
         driftBias += std::clamp(ctx.crossMarketLeadSignal * 0.025, -0.05, 0.05);
@@ -955,7 +961,7 @@ DayRangeForecast ForecastEngine::dayRangeWithContext(const std::vector<IntradayP
         driftBias += std::clamp(ctx.sentimentScore * 0.012, -0.05, 0.05);
     }
 
-    const double upRatio = std::clamp(0.50 + driftBias, 0.30, 0.70);
+    const double upRatio = std::clamp(0.50 + driftBias, 0.28, 0.72);
     const double downRatio = 1.0 - upRatio;
 
     const double tailExpansion = std::max(minGap * 1.5, effAtrVal * 0.16 * timeScale);
@@ -963,20 +969,32 @@ DayRangeForecast ForecastEngine::dayRangeWithContext(const std::vector<IntradayP
     const double anchorHigh = basePrice + fullBudget * upRatio;
     const double anchorLow  = basePrice - fullBudget * downRatio;
 
-    // 布朗运动反射原理分位数投影：由当前现价出发，结合剩余方差比例与共形校准因子构建 80% 联合覆盖极值带
+    // 融合 TWAP 均价与已现高低中轴作为日内扩散锚点，防止现价单点脉冲导致预高/预低同幅度实时跳动
+    const double twapPx = computeTwap(points);
+    const double midRangePx = 0.5 * (actHigh + actLow);
+    const double stableRefPx = 0.65 * lastPrice + 0.20 * (twapPx > 0.0 ? twapPx : lastPrice) + 0.15 * midRangePx;
+
+    // 布朗运动反射原理分位数投影：结合剩余方差比例与共形校准因子构建 80% 联合覆盖极值带
     const double dailySigmaEst = std::max(minGap * 2.0, (expectedFullRange / std::max(0.75, conformalMult)) / 1.52);
     const double sigmaRem = dailySigmaEst * timeScale;
     const double qZ = 1.48 * conformalMult;
-    const double upMult = std::clamp(1.0 + driftBias * 1.35, 0.62, 1.45);
-    const double downMult = std::clamp(1.0 - driftBias * 1.35, 0.62, 1.45);
+    const double upMult = std::clamp(1.0 + driftBias * 1.35, 0.58, 1.45);
+    const double downMult = std::clamp(1.0 - driftBias * 1.35, 0.58, 1.45);
 
-    const double reflHigh = lastPrice + qZ * sigmaRem * upMult;
-    const double reflLow  = lastPrice - qZ * sigmaRem * downMult;
+    const double reflHigh = stableRefPx + qZ * sigmaRem * upMult;
+    const double reflLow  = stableRefPx - qZ * sigmaRem * downMult;
 
-    // 日初适当参考前收中轴锚点，随着日内进展由现价反射分位数主导
-    const double wAnchor = std::clamp(0.28 * (1.0 - dayFraction), 0.05, 0.28);
-    const double projHigh = (1.0 - wAnchor) * reflHigh + wAnchor * anchorHigh;
-    const double projLow  = (1.0 - wAnchor) * reflLow  + wAnchor * anchorLow;
+    // 日初适当参考前收/今开中轴锚点，随着日内进展由稳健反射分位数主导
+    const double wAnchor = std::clamp(0.28 * (1.0 - dayFraction), 0.08, 0.28);
+    double projHigh = (1.0 - wAnchor) * reflHigh + wAnchor * anchorHigh;
+    double projLow  = (1.0 - wAnchor) * reflLow  + wAnchor * anchorLow;
+
+    // 强空/弱势与利空共振且现价显著受制于今高下方时，收敛过度虚高的上方拓展空间
+    if (ctx.multiDayTrend.valid && !ctx.multiDayTrend.allowLongBias()
+        && ctx.sentimentScore < -0.5 && actHigh > lastPrice + minGap * 2.0) {
+        const double bearCap = actHigh + std::max(minGap * 2.0, effAtrVal * 0.25 * timeScale);
+        projHigh = std::min(projHigh, 0.5 * (projHigh + bearCap));
+    }
 
     double predHigh = std::max(actHigh + minGap * 0.5, projHigh);
     if (out.highAlreadyInProb >= 0.85 && dayFraction >= 0.80) {
@@ -1313,8 +1331,8 @@ PatternResult ForecastEngine::identifyPattern(const std::vector<IntradayPoint>& 
             r.netReward = (fee > 0.0) ? (curPx * (1.0 - fee) - target) : (curPx - target);
             r.netRisk = (fee > 0.0) ? (stopLoss - curPx * (1.0 - fee)) : (stopLoss - curPx);
             r.rrr = (r.netRisk > 0.05) ? std::max(0.0, r.netReward / r.netRisk) : 0.0;
-            const double atrDist = effAtr * (curPx > 1000.0 ? 1.8 : 1.5);
-            r.atrTrailingStop = curPx + atrDist;
+            // 现货积存金仅支持多头持仓，空头破位不设置高于现价的做空追踪止盈位，防止误触发多头移动止盈
+            r.atrTrailingStop = 0.0;
         } else {
             r.atrTrailingStop = 0.0;
         }
@@ -2279,10 +2297,10 @@ ConfluenceDecision ForecastEngine::evaluateDecision(
     res.stopLoss = s - 0.6 * effAtr;
 
     // -------------------------------------------------------------
-    // 4) 手续费与安全边际过滤
+    // 4) 手续费与安全边际过滤（严格按实际阻力目标测算，杜绝用 ATR 虚构目标绕过费损拦截）
     // -------------------------------------------------------------
     res.roundTripFee = curPx * cfg.feeRate;
-    const double targetP = std::max(res.takeProfit1, curPx + 1.2 * effAtr);
+    const double targetP = (res.takeProfit1 > curPx) ? res.takeProfit1 : curPx;
     const double buyCost = curPx;
     const double sellProceeds = (cfg.feeRate > 0.0) ? (targetP * (1.0 - cfg.feeRate)) : targetP;
     const double stopProceeds = (cfg.feeRate > 0.0) ? (res.stopLoss * (1.0 - cfg.feeRate)) : res.stopLoss;

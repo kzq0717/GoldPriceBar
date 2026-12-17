@@ -215,8 +215,23 @@ bool ExtremeDatabase::ensureSchema()
         "  remaining_cost REAL,"
         "  note TEXT"
         ")"));
+    q.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS idx_sim_trades_time ON simulated_trades(trade_time)"));
+
+    // 修复历史跨日误结算的预测记录（用对应交易日真实 daily_extremes / daily_bars 高低覆盖错配的次日数据）
     q.exec(QStringLiteral(
-        "CREATE INDEX IF NOT EXISTS idx_sim_trades_time ON simulated_trades(trade_time)"));
+        "UPDATE forecast_logs SET "
+        "  actual_high = (SELECT de.high_price FROM daily_extremes de "
+        "                 WHERE de.trade_date = substr(forecast_logs.made_at, 1, 10) "
+        "                   AND de.source = forecast_logs.source LIMIT 1), "
+        "  actual_low  = (SELECT de.low_price FROM daily_extremes de "
+        "                 WHERE de.trade_date = substr(forecast_logs.made_at, 1, 10) "
+        "                   AND de.source = forecast_logs.source LIMIT 1) "
+        "WHERE settled = 1 AND settled_at IS NOT NULL "
+        "  AND substr(made_at, 1, 10) < substr(settled_at, 1, 10) "
+        "  AND EXISTS (SELECT 1 FROM daily_extremes de "
+        "              WHERE de.trade_date = substr(forecast_logs.made_at, 1, 10) "
+        "                AND de.source = forecast_logs.source "
+        "                AND de.high_price > 0 AND de.low_price > 0)"));
 
     return true;
 }
@@ -1126,20 +1141,52 @@ int ExtremeDatabase::settleForecasts(const QString& source, double actualHigh, d
     if (!m_open || actualHigh <= 0.0 || actualLow <= 0.0)
         return 0;
     QSqlDatabase db = QSqlDatabase::database(m_connectionName);
+    const QString todayStr = now.date().toString(Qt::ISODate);
+    const QString nowStr = now.toString(Qt::ISODate);
+
+    int totalAffected = 0;
+
+    // 1) 仅用当日实盘高低结算当日已到期预测，避免次日开机用今日价格污染昨日预测结算
     QSqlQuery q(db);
     q.prepare(QStringLiteral(
         "UPDATE forecast_logs SET actual_high=?, actual_low=?, settled=1, settled_at=? "
-        "WHERE settled=0 AND source=? AND mature_at<=?"));
+        "WHERE settled=0 AND source=? AND substr(made_at, 1, 10)=? AND mature_at<=?"));
     q.addBindValue(actualHigh);
     q.addBindValue(actualLow);
-    q.addBindValue(now.toString(Qt::ISODate));
+    q.addBindValue(nowStr);
     q.addBindValue(source);
-    q.addBindValue(now.toString(Qt::ISODate));
+    q.addBindValue(todayStr);
+    q.addBindValue(nowStr);
     if (!q.exec()) {
         qWarning() << "settleForecasts:" << q.lastError().text();
-        return 0;
+    } else {
+        totalAffected += q.numRowsAffected();
     }
-    return q.numRowsAffected();
+
+    // 2) 对历史遗留未结算记录，按其各自 made_at 日期查找 daily_extremes 真实高低进行补结算
+    QSqlQuery qPast(db);
+    qPast.prepare(QStringLiteral(
+        "UPDATE forecast_logs SET "
+        "  actual_high = (SELECT de.high_price FROM daily_extremes de "
+        "                 WHERE de.trade_date = substr(forecast_logs.made_at, 1, 10) "
+        "                   AND de.source = forecast_logs.source LIMIT 1), "
+        "  actual_low  = (SELECT de.low_price FROM daily_extremes de "
+        "                 WHERE de.trade_date = substr(forecast_logs.made_at, 1, 10) "
+        "                   AND de.source = forecast_logs.source LIMIT 1), "
+        "  settled = 1, "
+        "  settled_at = ? "
+        "WHERE settled = 0 AND source = ? AND substr(made_at, 1, 10) < ? "
+        "  AND EXISTS (SELECT 1 FROM daily_extremes de "
+        "              WHERE de.trade_date = substr(forecast_logs.made_at, 1, 10) "
+        "                AND de.source = forecast_logs.source "
+        "                AND de.high_price > 0 AND de.low_price > 0)"));
+    qPast.addBindValue(nowStr);
+    qPast.addBindValue(source);
+    qPast.addBindValue(todayStr);
+    if (qPast.exec()) {
+        totalAffected += qPast.numRowsAffected();
+    }
+    return totalAffected;
 }
 
 bool ExtremeDatabase::insertAlertEvent(const QDateTime& ts, const QString& source,

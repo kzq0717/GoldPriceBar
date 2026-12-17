@@ -1,4 +1,5 @@
 #include "SettingsDialog.h"
+#include "AgentAiService.h"
 #include "AppSettings.h"
 #include "EventCalendar.h"
 #include "ExtremeDatabase.h"
@@ -317,17 +318,19 @@ void SettingsDialog::setupUi()
         m_providerLabel = new QLabel(tr("大模型提供方："), this);
         m_providerCombo = new QComboBox(this);
         m_providerCombo->setMinimumWidth(200);
-        m_providerCombo->addItem(tr("DeepSeek (深度求索)"), QStringLiteral("deepseek"));
-        m_providerCombo->addItem(tr("智谱 GLM (BigModel)"), QStringLiteral("glm"));
-        m_providerCombo->addItem(tr("通义千问 (Qwen/百炼)"), QStringLiteral("qwen"));
-        m_providerCombo->addItem(tr("月之暗面 (Moonshot Kimi)"), QStringLiteral("moonshot"));
-        m_providerCombo->addItem(tr("xAI (Grok)"), QStringLiteral("xai"));
-        m_providerCombo->addItem(tr("Google Gemini"), QStringLiteral("gemini"));
-        m_providerCombo->addItem(tr("OpenAI (ChatGPT)"), QStringLiteral("openai"));
-        m_providerCombo->addItem(tr("自定义 (OpenAI 兼容)"), QStringLiteral("custom"));
+        for (const QVariant &v : AgentAiService::providerOptions()) {
+            const QVariantMap item = v.toMap();
+            m_providerCombo->addItem(item.value(QStringLiteral("name")).toString(),
+                                     item.value(QStringLiteral("id")).toString());
+        }
         form->addRow(m_providerLabel, m_providerCombo);
         connect(m_providerCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
                 this, &SettingsDialog::onProviderChanged);
+
+        m_endpointEdit = new QLineEdit(this);
+        m_endpointEdit->setPlaceholderText(tr("可选 OpenAI 兼容端点，留空使用默认地址"));
+        m_endpointLabel = new QLabel(tr("兼容端点："), this);
+        form->addRow(m_endpointLabel, m_endpointEdit);
 
         m_apiKeyEdit = new QLineEdit(this);
         m_apiKeyEdit->setEchoMode(QLineEdit::Password);
@@ -497,12 +500,15 @@ void SettingsDialog::onCategoryChanged(int row)
 void SettingsDialog::updateForecastUiState()
 {
     const bool online = m_forecastSlider->value() >= 1;
+    if (m_endpointEdit) m_endpointEdit->setEnabled(online);
+    if (m_endpointLabel) m_endpointLabel->setEnabled(online);
     m_apiKeyEdit->setEnabled(online);
     m_modelCombo->setEnabled(online);
     m_apiKeyLabel->setEnabled(online);
     m_modelLabel->setEnabled(online);
     if (online) {
-        m_forecastModeLabel->setText(tr("大模型(Grok)"));
+        const QString prov = m_providerCombo ? m_providerCombo->currentData().toString() : AgentAiService::instance().defaultProvider();
+        m_forecastModeLabel->setText(AgentAiService::providerDisplayName(prov));
         m_forecastModeLabel->setStyleSheet("color:#e67e22;font-size:12px;font-weight:bold;");
     } else {
         m_forecastModeLabel->setText(tr("本地推演"));
@@ -585,9 +591,12 @@ void SettingsDialog::loadFromSettings()
     if (m_forecastIntervalSpin)
         m_forecastIntervalSpin->setValue(settings.forecastIntervalSec());
     {
+        QSignalBlocker blocker(m_providerCombo);
         const int pi = m_providerCombo->findData(settings.llmProvider());
         m_providerCombo->setCurrentIndex(pi >= 0 ? pi : 0);
     }
+    if (m_endpointEdit)
+        m_endpointEdit->setText(settings.llmCustomEndpoint());
     updateApiKeyPlaceholder();
     fillDefaultModels();
     m_apiKeyEdit->setText(settings.xaiApiKey());
@@ -596,7 +605,7 @@ void SettingsDialog::loadFromSettings()
     int mi = m_modelCombo->findText(model);
     if (mi >= 0)
         m_modelCombo->setCurrentIndex(mi);
-    else
+    else if (!model.isEmpty())
         m_modelCombo->setEditText(model);
 
     updateForecastUiState();
@@ -639,6 +648,8 @@ void SettingsDialog::onAccept()
         settings.setForecastIntervalSec(m_forecastIntervalSpin->value());
     if (m_providerCombo)
         settings.setLlmProvider(m_providerCombo->currentData().toString());
+    if (m_endpointEdit)
+        settings.setLlmCustomEndpoint(m_endpointEdit->text().trimmed());
     settings.setXaiApiKey(m_apiKeyEdit->text().trimmed());
     settings.setXaiModel(m_modelCombo->currentText().trimmed());
     settings.setDatabaseDir(m_dbDirEdit->text().trimmed());
@@ -721,41 +732,8 @@ void SettingsDialog::fillDefaultModels()
     const QString cur = m_modelCombo->currentText();
     m_modelCombo->clear();
     const QString prov = m_providerCombo->currentData().toString();
-    if (prov == QStringLiteral("deepseek")) {
-        m_modelCombo->addItem(QStringLiteral("deepseek-chat"));
-        m_modelCombo->addItem(QStringLiteral("deepseek-reasoner"));
-    } else if (prov == QStringLiteral("glm") || prov == QStringLiteral("zhipu")) {
-        m_modelCombo->addItem(QStringLiteral("glm-4-plus"));
-        m_modelCombo->addItem(QStringLiteral("glm-4-flash"));
-        m_modelCombo->addItem(QStringLiteral("glm-4-long"));
-        m_modelCombo->addItem(QStringLiteral("glm-4v-plus"));
-        m_modelCombo->addItem(QStringLiteral("glm-3-turbo"));
-    } else if (prov == QStringLiteral("qwen")) {
-        m_modelCombo->addItem(QStringLiteral("qwen-max"));
-        m_modelCombo->addItem(QStringLiteral("qwen-plus"));
-        m_modelCombo->addItem(QStringLiteral("qwen-turbo"));
-        m_modelCombo->addItem(QStringLiteral("qwen-long"));
-    } else if (prov == QStringLiteral("moonshot")) {
-        m_modelCombo->addItem(QStringLiteral("moonshot-v1-8k"));
-        m_modelCombo->addItem(QStringLiteral("moonshot-v1-32k"));
-        m_modelCombo->addItem(QStringLiteral("moonshot-v1-128k"));
-    } else if (prov == QStringLiteral("gemini")) {
-        m_modelCombo->addItem(QStringLiteral("gemini-2.5-flash"));
-        m_modelCombo->addItem(QStringLiteral("gemini-2.0-flash"));
-        m_modelCombo->addItem(QStringLiteral("gemini-2.0-flash-lite"));
-        m_modelCombo->addItem(QStringLiteral("gemini-1.5-pro"));
-        m_modelCombo->addItem(QStringLiteral("gemini-1.5-flash"));
-    } else if (prov == QStringLiteral("openai")) {
-        m_modelCombo->addItem(QStringLiteral("gpt-4o"));
-        m_modelCombo->addItem(QStringLiteral("gpt-4o-mini"));
-        m_modelCombo->addItem(QStringLiteral("o1"));
-        m_modelCombo->addItem(QStringLiteral("o1-mini"));
-        m_modelCombo->addItem(QStringLiteral("gpt-4-turbo"));
-    } else {
-        m_modelCombo->addItem(QStringLiteral("grok-2-latest"));
-        m_modelCombo->addItem(QStringLiteral("grok-2"));
-        m_modelCombo->addItem(QStringLiteral("grok-beta"));
-        m_modelCombo->addItem(QStringLiteral("grok-vision-beta"));
+    for (const QString &m : AgentAiService::defaultModelsForProvider(prov)) {
+        m_modelCombo->addItem(m);
     }
     if (!cur.isEmpty()) {
         int i = m_modelCombo->findText(cur);
@@ -771,26 +749,27 @@ void SettingsDialog::updateApiKeyPlaceholder()
     if (!m_apiKeyEdit || !m_providerCombo)
         return;
     const QString prov = m_providerCombo->currentData().toString();
-    if (prov == QStringLiteral("deepseek"))
-        m_apiKeyEdit->setPlaceholderText(tr("DeepSeek API Key（platform.deepseek.com）"));
-    else if (prov == QStringLiteral("glm"))
-        m_apiKeyEdit->setPlaceholderText(tr("智谱 BigModel API Key（open.bigmodel.cn）"));
-    else if (prov == QStringLiteral("qwen"))
-        m_apiKeyEdit->setPlaceholderText(tr("阿里云百炼 API Key（dashscope.console.aliyun.com）"));
-    else if (prov == QStringLiteral("moonshot"))
-        m_apiKeyEdit->setPlaceholderText(tr("Moonshot Kimi API Key（platform.moonshot.cn）"));
-    else if (prov == QStringLiteral("gemini"))
-        m_apiKeyEdit->setPlaceholderText(tr("Gemini API Key（aistudio.google.com）"));
-    else if (prov == QStringLiteral("openai"))
-        m_apiKeyEdit->setPlaceholderText(tr("OpenAI API Key（platform.openai.com）"));
-    else
-        m_apiKeyEdit->setPlaceholderText(tr("xAI API Key（console.x.ai）"));
+    m_apiKeyEdit->setPlaceholderText(tr("API Key (%1)").arg(AgentAiService::providerPlaceholder(prov)));
+    if (m_endpointEdit) {
+        const QString defUrl = AgentAiService::defaultProviderEndpoint(prov);
+        if (prov == QStringLiteral("custom")) {
+            m_endpointEdit->setPlaceholderText(tr("必填 OpenAI 兼容端点，如 https://integrate.api.nvidia.com/v1/chat/completions"));
+        } else if (prov == QStringLiteral("gemini")) {
+            m_endpointEdit->setPlaceholderText(tr("可选 Gemini 反代域名，留空使用官方地址"));
+        } else {
+            m_endpointEdit->setPlaceholderText(tr("可选兼容端点，留空使用默认 (%1)").arg(defUrl));
+        }
+    }
 }
 
 void SettingsDialog::onProviderChanged(int)
 {
+    if (m_endpointEdit) {
+        m_endpointEdit->clear();
+    }
     updateApiKeyPlaceholder();
     fillDefaultModels();
+    updateForecastUiState();
     if (!m_apiKeyEdit->text().trimmed().isEmpty() && m_forecastSlider
         && m_forecastSlider->value() == 1)
         onRefreshModels();
@@ -812,43 +791,25 @@ void SettingsDialog::onRefreshModels()
     }
 
     const QString prov = m_providerCombo->currentData().toString();
+    const QString endpoint = m_endpointEdit ? m_endpointEdit->text().trimmed() : QString();
+    const QUrl url = AgentAiService::resolveModelsEndpointUrl(prov, key, endpoint);
+    if (!url.isValid() || url.isEmpty()) {
+        QMessageBox::information(this, tr("拉取模型"), tr("请先填写有效的 OpenAI 兼容端点 URL"));
+        return;
+    }
+
     QNetworkRequest req;
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                      QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setTransferTimeout(20000);
     req.setHeader(QNetworkRequest::UserAgentHeader,
-                  QStringLiteral("GoldPriceBarLite/0.7.7"));
-
-    if (prov == QStringLiteral("gemini")) {
-        const QUrl url(QStringLiteral(
-            "https://generativelanguage.googleapis.com/v1beta/models?key=%1&pageSize=100")
-                           .arg(QString::fromUtf8(QUrl::toPercentEncoding(key))));
-        req.setUrl(url);
-    } else if (prov == QStringLiteral("deepseek")) {
-        req.setUrl(QUrl(QStringLiteral("https://api.deepseek.com/models")));
-        req.setRawHeader("Authorization", QByteArray("Bearer ") + key.toUtf8());
-        req.setRawHeader("Accept", "application/json");
-    } else if (prov == QStringLiteral("glm") || prov == QStringLiteral("zhipu")) {
-        req.setUrl(QUrl(QStringLiteral("https://open.bigmodel.cn/api/paas/v4/models")));
-        req.setRawHeader("Authorization", QByteArray("Bearer ") + key.toUtf8());
-        req.setRawHeader("Accept", "application/json");
-    } else if (prov == QStringLiteral("qwen")) {
-        req.setUrl(QUrl(QStringLiteral("https://dashscope.aliyuncs.com/compatible-mode/v1/models")));
-        req.setRawHeader("Authorization", QByteArray("Bearer ") + key.toUtf8());
-        req.setRawHeader("Accept", "application/json");
-    } else if (prov == QStringLiteral("moonshot")) {
-        req.setUrl(QUrl(QStringLiteral("https://api.moonshot.cn/v1/models")));
-        req.setRawHeader("Authorization", QByteArray("Bearer ") + key.toUtf8());
-        req.setRawHeader("Accept", "application/json");
-    } else if (prov == QStringLiteral("openai")) {
-        req.setUrl(QUrl(QStringLiteral("https://api.openai.com/v1/models")));
-        req.setRawHeader("Authorization", QByteArray("Bearer ") + key.toUtf8());
-        req.setRawHeader("Accept", "application/json");
-    } else {
-        req.setUrl(QUrl(QStringLiteral("https://api.x.ai/v1/models")));
+                  QStringLiteral("GoldPriceBarLite/1.4.0"));
+    req.setUrl(url);
+    if (AgentAiService::normalizeProvider(prov) != QStringLiteral("gemini")) {
         req.setRawHeader("Authorization", QByteArray("Bearer ") + key.toUtf8());
         req.setRawHeader("Accept", "application/json");
     }
+
     m_modelsReply = m_modelsNam->get(req);
     if (m_refreshModelsBtn)
         m_refreshModelsBtn->setEnabled(false);
@@ -879,49 +840,13 @@ void SettingsDialog::onModelsListFinished()
         return;
     }
 
-    QJsonParseError pe{};
-    const QJsonDocument doc = QJsonDocument::fromJson(raw, &pe);
-    if (pe.error != QJsonParseError::NoError) {
-        QMessageBox::warning(this, tr("拉取模型"), tr("JSON 解析失败"));
+    QStringList models;
+    QString parseErr;
+    const QString prov = m_providerCombo->currentData().toString();
+    if (!AgentAiService::parseModelListResponse(prov, raw, models, parseErr)) {
+        QMessageBox::warning(this, tr("拉取模型"), parseErr);
         return;
     }
-
-    QStringList models;
-    const QString prov = m_providerCombo->currentData().toString();
-    if (prov == QStringLiteral("gemini")) {
-        const QJsonArray arr = doc.object().value(QStringLiteral("models")).toArray();
-        for (const QJsonValue& v : arr) {
-            const QJsonObject o = v.toObject();
-            const QJsonArray methods = o.value(QStringLiteral("supportedGenerationMethods")).toArray();
-            bool canGen = false;
-            for (const QJsonValue& m : methods) {
-                if (m.toString() == QStringLiteral("generateContent")) {
-                    canGen = true;
-                    break;
-                }
-            }
-            if (!canGen)
-                continue;
-            QString name = o.value(QStringLiteral("name")).toString();
-            if (name.startsWith(QStringLiteral("models/")))
-                name = name.mid(7);
-            if (!name.isEmpty())
-                models.append(name);
-        }
-    } else {
-        // OpenAI-style: { data: [ { id: "grok-..." } ] }
-        QJsonArray arr = doc.object().value(QStringLiteral("data")).toArray();
-        if (arr.isEmpty() && doc.isArray())
-            arr = doc.array();
-        for (const QJsonValue& v : arr) {
-            const QString id = v.toObject().value(QStringLiteral("id")).toString();
-            if (!id.isEmpty())
-                models.append(id);
-        }
-    }
-
-    models.removeDuplicates();
-    models.sort();
     if (models.isEmpty()) {
         QMessageBox::information(this, tr("拉取模型"),
                                  tr("未解析到可用模型，已保留默认列表"));
