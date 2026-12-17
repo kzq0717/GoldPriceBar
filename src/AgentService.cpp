@@ -133,8 +133,10 @@ bool AgentService::init() {
         return false;
     }
 
+    seedCurriculumsToDatabase();
     loadCurriculum();
     seedDefaultAgents();
+    migrateLegacyCurriculums();
     migrateLegacySmartTasks();
 
     if (!m_nam) {
@@ -296,92 +298,570 @@ bool AgentService::ensureDatabase() {
         return false;
     }
 
+    // 阶梯课程体系元信息表（初级 / 中级 / 高级均写入数据库存储）
+    const QString createCoursesTable = QStringLiteral(
+        "CREATE TABLE IF NOT EXISTS curriculum_courses ("
+        "  course_id TEXT PRIMARY KEY,"
+        "  language TEXT NOT NULL,"
+        "  level TEXT NOT NULL,"
+        "  level_label TEXT NOT NULL,"
+        "  course_name TEXT NOT NULL,"
+        "  description TEXT,"
+        "  total_days INTEGER NOT NULL DEFAULT 30,"
+        "  stages_json TEXT,"
+        "  sort_order INTEGER NOT NULL DEFAULT 0,"
+        "  is_builtin INTEGER NOT NULL DEFAULT 1,"
+        "  created_at TEXT NOT NULL,"
+        "  updated_at TEXT NOT NULL"
+        ");"
+    );
+    if (!q.exec(createCoursesTable)) {
+        Logger::error(QStringLiteral("Failed to create curriculum_courses table: %1").arg(q.lastError().text()));
+        return false;
+    }
+
+    // 阶梯课程逐日知识点内容表
+    const QString createTopicsTable = QStringLiteral(
+        "CREATE TABLE IF NOT EXISTS curriculum_topics ("
+        "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "  course_id TEXT NOT NULL,"
+        "  day INTEGER NOT NULL,"
+        "  stage TEXT NOT NULL,"
+        "  title TEXT NOT NULL,"
+        "  difficulty INTEGER NOT NULL DEFAULT 1,"
+        "  summary TEXT,"
+        "  key_points_json TEXT,"
+        "  code_example TEXT,"
+        "  pitfall_or_interview TEXT,"
+        "  UNIQUE(course_id, day)"
+        ");"
+    );
+    if (!q.exec(createTopicsTable)) {
+        Logger::error(QStringLiteral("Failed to create curriculum_topics table: %1").arg(q.lastError().text()));
+        return false;
+    }
+
+    const QString createTopicsIndex = QStringLiteral(
+        "CREATE INDEX IF NOT EXISTS idx_curriculum_topics_course_day "
+        "ON curriculum_topics(course_id, day);"
+    );
+    if (!q.exec(createTopicsIndex)) {
+        Logger::error(QStringLiteral("Failed to create idx_curriculum_topics_course_day: %1").arg(q.lastError().text()));
+        return false;
+    }
+
     m_dbReady = true;
     return true;
 }
 
+namespace {
+
+struct BuiltinSeedCourse {
+    const char *courseId;
+    const char *language;
+    const char *level;
+    const char *levelLabel;
+    const char *defaultName;
+    int sortOrder;
+    const char *resPath;
+    const char *fileName;
+};
+
+constexpr BuiltinSeedCourse kBuiltinSeedCourses[] = {
+    { "cpp_beginner",     "cpp",  "beginner",     "初级", "C++ 初级 · 核心知识点 30 天阶梯通关路线", 1, ":/data/cpp_30days_curriculum.json",               "data/cpp_30days_curriculum.json" },
+    { "cpp_intermediate", "cpp",  "intermediate", "中级", "C++ 中级 · 现代工程架构与并发网络 30 天实战", 2, ":/data/cpp_intermediate_30days_curriculum.json",  "data/cpp_intermediate_30days_curriculum.json" },
+    { "cpp_advanced",     "cpp",  "advanced",     "高级", "C++ 高级 · 编译底层、无锁架构与超低延迟实战", 3, ":/data/cpp_advanced_30days_curriculum.json",      "data/cpp_advanced_30days_curriculum.json" },
+    { "rust_beginner",    "rust", "beginner",     "初级", "Rust 初级 · 30天从入门到学通核心路线",          4, ":/data/rust_30days_curriculum.json",              "data/rust_30days_curriculum.json" },
+    { "rust_intermediate","rust", "intermediate", "中级", "Rust 中级 · 类型状态机、异步 Tokio 与网络系统实战", 5, ":/data/rust_intermediate_30days_curriculum.json", "data/rust_intermediate_30days_curriculum.json" },
+    { "rust_advanced",    "rust", "advanced",     "高级", "Rust 高级 · Unsafe 内核、无锁原语与分布式存储实战", 6, ":/data/rust_advanced_30days_curriculum.json",     "data/rust_advanced_30days_curriculum.json" }
+};
+
+QJsonObject loadCurriculumSeedJson(const QString &resPath, const QString &fileName) {
+    QString jsonContent;
+    QFile resFile(resPath);
+    if (resFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        jsonContent = QString::fromUtf8(resFile.readAll());
+        resFile.close();
+    } else {
+        QString localPath = QDir(QCoreApplication::applicationDirPath()).filePath(fileName);
+        QFile localFile(localPath);
+        if (!localFile.exists()) {
+            localPath = QDir::current().filePath(fileName);
+            localFile.setFileName(localPath);
+        }
+#ifdef GOLDBAR_SOURCE_DIR
+        if (!localFile.exists()) {
+            localPath = QDir(QStringLiteral(GOLDBAR_SOURCE_DIR)).filePath(fileName);
+            localFile.setFileName(localPath);
+        }
+#endif
+        if (localFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            jsonContent = QString::fromUtf8(localFile.readAll());
+            localFile.close();
+        }
+    }
+    if (jsonContent.isEmpty()) {
+        return {};
+    }
+    const QJsonDocument doc = QJsonDocument::fromJson(jsonContent.toUtf8());
+    return doc.isObject() ? doc.object() : QJsonObject();
+}
+
+} // namespace
+
+void AgentService::seedCurriculumsToDatabase() {
+    QSqlDatabase db = QSqlDatabase::database(m_connectionName);
+    if (!db.isOpen()) return;
+
+    const QString nowStr = QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+
+    for (const auto &spec : kBuiltinSeedCourses) {
+        const QString cid = QString::fromUtf8(spec.courseId);
+        int existingCourseCount = 0;
+        int existingTopicCount = 0;
+
+        {
+            QSqlQuery cq(db);
+            cq.prepare(QStringLiteral("SELECT COUNT(*) FROM curriculum_courses WHERE course_id = :cid;"));
+            cq.bindValue(QStringLiteral(":cid"), cid);
+            if (cq.exec() && cq.next()) {
+                existingCourseCount = cq.value(0).toInt();
+            }
+        }
+        {
+            QSqlQuery tq(db);
+            tq.prepare(QStringLiteral("SELECT COUNT(*) FROM curriculum_topics WHERE course_id = :cid;"));
+            tq.bindValue(QStringLiteral(":cid"), cid);
+            if (tq.exec() && tq.next()) {
+                existingTopicCount = tq.value(0).toInt();
+            }
+        }
+
+        const QJsonObject rootObj = loadCurriculumSeedJson(QString::fromUtf8(spec.resPath), QString::fromUtf8(spec.fileName));
+        if (rootObj.isEmpty()) {
+            Logger::warn(QStringLiteral("Seed curriculum file missing or invalid: %1").arg(QString::fromUtf8(spec.fileName)));
+            continue;
+        }
+
+        const QJsonArray topics = rootObj.value(QStringLiteral("topics")).toArray();
+        if (existingCourseCount > 0 && existingTopicCount >= topics.size()) {
+            continue;
+        }
+
+        const QString courseName = rootObj.value(QStringLiteral("course_name")).toString().trimmed().isEmpty()
+                                     ? QString::fromUtf8(spec.defaultName)
+                                     : rootObj.value(QStringLiteral("course_name")).toString().trimmed();
+        const QString description = rootObj.value(QStringLiteral("description")).toString();
+        const int totalDays = rootObj.value(QStringLiteral("total_days")).toInt(topics.size() > 0 ? topics.size() : 30);
+        const QString stagesJson = QString::fromUtf8(QJsonDocument(rootObj.value(QStringLiteral("stages")).toArray()).toJson(QJsonDocument::Compact));
+
+        db.transaction();
+        QSqlQuery insCourse(db);
+        insCourse.prepare(QStringLiteral(
+            "INSERT OR IGNORE INTO curriculum_courses "
+            "(course_id, language, level, level_label, course_name, description, total_days, stages_json, sort_order, is_builtin, created_at, updated_at) "
+            "VALUES (:cid, :lang, :lvl, :lbl, :cname, :desc, :days, :stages, :sort, 1, :ts, :ts);"
+        ));
+        insCourse.bindValue(QStringLiteral(":cid"), cid);
+        insCourse.bindValue(QStringLiteral(":lang"), QString::fromUtf8(spec.language));
+        insCourse.bindValue(QStringLiteral(":lvl"), QString::fromUtf8(spec.level));
+        insCourse.bindValue(QStringLiteral(":lbl"), QString::fromUtf8(spec.levelLabel));
+        insCourse.bindValue(QStringLiteral(":cname"), courseName);
+        insCourse.bindValue(QStringLiteral(":desc"), description);
+        insCourse.bindValue(QStringLiteral(":days"), totalDays);
+        insCourse.bindValue(QStringLiteral(":stages"), stagesJson);
+        insCourse.bindValue(QStringLiteral(":sort"), spec.sortOrder);
+        insCourse.bindValue(QStringLiteral(":ts"), nowStr);
+        if (!insCourse.exec()) {
+            Logger::error(QStringLiteral("Failed to seed course %1: %2").arg(cid, insCourse.lastError().text()));
+        }
+
+        for (int i = 0; i < topics.size(); ++i) {
+            const QJsonObject tObj = topics.at(i).toObject();
+            const int day = tObj.value(QStringLiteral("day")).toInt(i + 1);
+            const QString stage = tObj.value(QStringLiteral("stage")).toString();
+            const QString title = tObj.value(QStringLiteral("title")).toString();
+            const int difficulty = tObj.value(QStringLiteral("difficulty")).toInt(1);
+            const QString summary = tObj.value(QStringLiteral("summary")).toString();
+            const QString kpJson = QString::fromUtf8(QJsonDocument(tObj.value(QStringLiteral("key_points")).toArray()).toJson(QJsonDocument::Compact));
+            const QString codeExample = tObj.value(QStringLiteral("code_example")).toString();
+            const QString pitfall = tObj.value(QStringLiteral("pitfall_or_interview")).toString();
+
+            QSqlQuery insTopic(db);
+            insTopic.prepare(QStringLiteral(
+                "INSERT OR IGNORE INTO curriculum_topics "
+                "(course_id, day, stage, title, difficulty, summary, key_points_json, code_example, pitfall_or_interview) "
+                "VALUES (:cid, :day, :stage, :title, :diff, :sum, :kp, :code, :pit);"
+            ));
+            insTopic.bindValue(QStringLiteral(":cid"), cid);
+            insTopic.bindValue(QStringLiteral(":day"), day);
+            insTopic.bindValue(QStringLiteral(":stage"), stage);
+            insTopic.bindValue(QStringLiteral(":title"), title);
+            insTopic.bindValue(QStringLiteral(":diff"), difficulty);
+            insTopic.bindValue(QStringLiteral(":sum"), summary);
+            insTopic.bindValue(QStringLiteral(":kp"), kpJson);
+            insTopic.bindValue(QStringLiteral(":code"), codeExample);
+            insTopic.bindValue(QStringLiteral(":pit"), pitfall);
+            if (!insTopic.exec()) {
+                Logger::error(QStringLiteral("Failed to seed topic %1 day %2: %3").arg(cid).arg(day).arg(insTopic.lastError().text()));
+            }
+        }
+        db.commit();
+        Logger::info(QStringLiteral("Seeded curriculum course %1 (%2 topics) into SQLite").arg(cid).arg(topics.size()));
+    }
+}
+
 void AgentService::loadCurriculum() {
+    QMutexLocker locker(&m_mutex);
+    m_courseMetaList.clear();
+    m_courseMetas.clear();
     m_curriculums.clear();
     m_curriculumTopics.clear();
 
-    auto loadJson = [](const QString &resPath, const QString &fileName) -> QVariantList {
-        QVariantList list;
-        QString jsonContent;
-        QFile resFile(resPath);
-        if (resFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            jsonContent = QString::fromUtf8(resFile.readAll());
-            resFile.close();
-        } else {
-            QString localPath = QDir(QCoreApplication::applicationDirPath()).filePath(fileName);
-            QFile localFile(localPath);
-            if (!localFile.exists()) {
-                localPath = QDir::current().filePath(fileName);
-                localFile.setFileName(localPath);
-            }
-            if (localFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
-                jsonContent = QString::fromUtf8(localFile.readAll());
-                localFile.close();
-            }
-        }
-        if (!jsonContent.isEmpty()) {
-            QJsonDocument doc = QJsonDocument::fromJson(jsonContent.toUtf8());
-            if (doc.isObject()) {
-                QJsonArray topics = doc.object().value(QStringLiteral("topics")).toArray();
-                for (const auto &val : topics) {
-                    list.append(val.toObject().toVariantMap());
+    QSqlDatabase db = QSqlDatabase::database(m_connectionName);
+    if (!db.isOpen()) {
+        Logger::warn(QStringLiteral("AgentService::loadCurriculum: DB is not open"));
+        return;
+    }
+
+    // 1. 从 SQLite curriculum_topics 加载全部课程的逐日内容
+    {
+        QSqlQuery tq(db);
+        if (tq.exec(QStringLiteral(
+                "SELECT course_id, day, stage, title, difficulty, summary, key_points_json, code_example, pitfall_or_interview "
+                "FROM curriculum_topics ORDER BY course_id ASC, day ASC;"))) {
+            while (tq.next()) {
+                const QString cid = tq.value(0).toString();
+                QVariantMap topic;
+                topic[QStringLiteral("course_id")] = cid;
+                topic[QStringLiteral("day")] = tq.value(1).toInt();
+                topic[QStringLiteral("stage")] = tq.value(2).toString();
+                topic[QStringLiteral("title")] = tq.value(3).toString();
+                topic[QStringLiteral("difficulty")] = tq.value(4).toInt();
+                topic[QStringLiteral("summary")] = tq.value(5).toString();
+
+                QVariantList kpList;
+                const QJsonDocument kpDoc = QJsonDocument::fromJson(tq.value(6).toString().toUtf8());
+                if (kpDoc.isArray()) {
+                    for (const QJsonValue &v : kpDoc.array()) {
+                        kpList.append(v.toString());
+                    }
                 }
+                topic[QStringLiteral("key_points")] = kpList;
+                topic[QStringLiteral("code_example")] = tq.value(7).toString();
+                topic[QStringLiteral("pitfall_or_interview")] = tq.value(8).toString();
+
+                m_curriculums[cid].append(topic);
             }
+        } else {
+            Logger::error(QStringLiteral("Failed to load curriculum_topics: %1").arg(tq.lastError().text()));
         }
-        return list;
-    };
+    }
 
-    QVariantList cppList = loadJson(QStringLiteral(":/data/cpp_30days_curriculum.json"), QStringLiteral("data/cpp_30days_curriculum.json"));
-    m_curriculumTopics = cppList;
-    m_curriculums[QStringLiteral("cpp")] = cppList;
-    m_curriculums[QStringLiteral("cpp_daily_master")] = cppList;
+    // 2. 从 SQLite curriculum_courses 加载课程元数据
+    {
+        QSqlQuery cq(db);
+        if (cq.exec(QStringLiteral(
+                "SELECT course_id, language, level, level_label, course_name, description, total_days, stages_json, sort_order, is_builtin "
+                "FROM curriculum_courses ORDER BY sort_order ASC, created_at ASC;"))) {
+            while (cq.next()) {
+                const QString cid = cq.value(0).toString();
+                QVariantMap meta;
+                meta[QStringLiteral("courseId")] = cid;
+                meta[QStringLiteral("language")] = cq.value(1).toString();
+                meta[QStringLiteral("level")] = cq.value(2).toString();
+                meta[QStringLiteral("levelLabel")] = cq.value(3).toString();
+                meta[QStringLiteral("courseName")] = cq.value(4).toString();
+                meta[QStringLiteral("description")] = cq.value(5).toString();
+                const int topicCount = m_curriculums.value(cid).size();
+                const int dbTotal = cq.value(6).toInt();
+                meta[QStringLiteral("totalDays")] = (topicCount > 0) ? topicCount : (dbTotal > 0 ? dbTotal : 30);
+                meta[QStringLiteral("topicCount")] = topicCount;
 
-    QVariantList rustList = loadJson(QStringLiteral(":/data/rust_30days_curriculum.json"), QStringLiteral("data/rust_30days_curriculum.json"));
-    m_curriculums[QStringLiteral("rust")] = rustList;
-    m_curriculums[QStringLiteral("rust_master_30days")] = rustList;
+                QVariantList stageList;
+                const QJsonDocument stDoc = QJsonDocument::fromJson(cq.value(7).toString().toUtf8());
+                if (stDoc.isArray()) {
+                    for (const QJsonValue &sv : stDoc.array()) {
+                        stageList.append(sv.toObject().toVariantMap());
+                    }
+                }
+                meta[QStringLiteral("stages")] = stageList;
+                meta[QStringLiteral("sortOrder")] = cq.value(8).toInt();
+                meta[QStringLiteral("isBuiltin")] = (cq.value(9).toInt() != 0);
 
-    Logger::info(QStringLiteral("Loaded %1 C++ and %2 Rust curriculum topics").arg(cppList.size()).arg(rustList.size()));
+                m_courseMetaList.append(meta);
+                m_courseMetas.insert(cid, meta);
+            }
+        } else {
+            Logger::error(QStringLiteral("Failed to load curriculum_courses: %1").arg(cq.lastError().text()));
+        }
+    }
+
+    m_curriculumTopics = m_curriculums.value(QStringLiteral("cpp_beginner"));
+    Logger::info(QStringLiteral("Loaded %1 curriculum courses from SQLite (%2 total topics)")
+                     .arg(m_courseMetaList.size())
+                     .arg([this]() {
+                         int sum = 0;
+                         for (const auto &lst : m_curriculums) sum += lst.size();
+                         return sum;
+                     }()));
+}
+
+bool AgentService::reloadCurriculumFromDatabase() {
+    loadCurriculum();
+    emit curriculumsUpdated();
+    return !m_courseMetaList.isEmpty();
+}
+
+QVariantList AgentService::getCurriculumCourses(const QString &language) const {
+    QMutexLocker locker(&m_mutex);
+    const QString langFilter = language.trimmed().toLower();
+    QVariantList out;
+    for (const QVariantMap &meta : m_courseMetaList) {
+        if (!langFilter.isEmpty() && meta.value(QStringLiteral("language")).toString().toLower() != langFilter) {
+            continue;
+        }
+        out.append(meta);
+    }
+    return out;
+}
+
+QString AgentService::resolveCourseIdForTask(const AgentTask &task) const {
+    const QString explicitCid = task.content.value(QStringLiteral("course_id")).toString().trimmed();
+    if (explicitCid.compare(QStringLiteral("custom"), Qt::CaseInsensitive) == 0) {
+        return QString();
+    }
+    if (!explicitCid.isEmpty()) {
+        if (m_courseMetas.contains(explicitCid)) return explicitCid;
+        const QString mapped = resolveCurriculumCourseId(explicitCid);
+        if (!mapped.isEmpty() && m_courseMetas.contains(mapped)) return mapped;
+    }
+
+    const QString legacyCid = task.content.value(QStringLiteral("curriculum_id")).toString().trimmed();
+    if (!legacyCid.isEmpty()) {
+        const QString mapped = resolveCurriculumCourseId(legacyCid);
+        if (!mapped.isEmpty() && m_courseMetas.contains(mapped)) return mapped;
+    }
+
+    const QString blob = (task.id + QLatin1Char(' ') + task.name + QLatin1Char(' ')
+                        + task.content.value(QStringLiteral("message")).toString() + QLatin1Char(' ')
+                        + task.content.value(QStringLiteral("prompt")).toString()).toLower();
+
+    QString lang = task.content.value(QStringLiteral("language")).toString().trimmed().toLower();
+    if (lang.isEmpty()) {
+        if (blob.contains(QStringLiteral("rust"))) {
+            lang = QStringLiteral("rust");
+        } else {
+            lang = QStringLiteral("cpp");
+        }
+    }
+
+    QString lvl = task.content.value(QStringLiteral("course_level")).toString().trimmed().toLower();
+    if (lvl.isEmpty()) {
+        if (blob.contains(QStringLiteral("高级")) || blob.contains(QStringLiteral("advanced"))) {
+            lvl = QStringLiteral("advanced");
+        } else if (blob.contains(QStringLiteral("中级")) || blob.contains(QStringLiteral("intermediate"))) {
+            lvl = QStringLiteral("intermediate");
+        } else {
+            lvl = QStringLiteral("beginner");
+        }
+    }
+
+    const QString candidate = lang + QLatin1Char('_') + lvl;
+    if (m_courseMetas.contains(candidate)) {
+        return candidate;
+    }
+    return (lang == QStringLiteral("rust")) ? QStringLiteral("rust_beginner") : QStringLiteral("cpp_beginner");
+}
+
+QString AgentService::resolveCurriculumCourseId(const QString &courseOrAgentId) const {
+    QMutexLocker locker(&m_mutex);
+    const QString key = courseOrAgentId.trimmed();
+    if (key.isEmpty()) {
+        return QStringLiteral("cpp_beginner");
+    }
+    if (m_courseMetas.contains(key)) {
+        return key;
+    }
+
+    const QString lower = key.toLower();
+    if (lower == QStringLiteral("cpp") || lower == QStringLiteral("cpp_core_30days")) {
+        return QStringLiteral("cpp_beginner");
+    }
+    if (lower == QStringLiteral("rust") || lower == QStringLiteral("rust_master_30days") || lower == QStringLiteral("rust_30days")) {
+        return QStringLiteral("rust_beginner");
+    }
+
+    const AgentTask t = getTask(key);
+    if (!t.id.isEmpty()) {
+        return resolveCourseIdForTask(t);
+    }
+
+    if (lower == QStringLiteral("cpp_daily_master")) {
+        return QStringLiteral("cpp_beginner");
+    }
+    if (lower.contains(QStringLiteral("rust"))) {
+        if (lower.contains(QStringLiteral("advanced")) || lower.contains(QStringLiteral("高级"))) return QStringLiteral("rust_advanced");
+        if (lower.contains(QStringLiteral("intermediate")) || lower.contains(QStringLiteral("中级"))) return QStringLiteral("rust_intermediate");
+        return QStringLiteral("rust_beginner");
+    }
+    if (lower.contains(QStringLiteral("advanced")) || lower.contains(QStringLiteral("高级"))) return QStringLiteral("cpp_advanced");
+    if (lower.contains(QStringLiteral("intermediate")) || lower.contains(QStringLiteral("中级"))) return QStringLiteral("cpp_intermediate");
+    return QStringLiteral("cpp_beginner");
+}
+
+QVariantMap AgentService::getCurriculumCourseMeta(const QString &courseOrAgentId) const {
+    QMutexLocker locker(&m_mutex);
+    const QString cid = resolveCurriculumCourseId(courseOrAgentId);
+    if (cid.isEmpty()) {
+        return QVariantMap();
+    }
+    return m_courseMetas.value(cid);
+}
+
+bool AgentService::setCurriculumTaskCourse(const QString &agentId, const QString &courseId, bool resetToDayOne) {
+    QMutexLocker locker(&m_mutex);
+    const QString resolvedCid = resolveCurriculumCourseId(courseId);
+    if (!m_courseMetas.contains(resolvedCid)) {
+        return false;
+    }
+    AgentTask t = getTask(agentId);
+    if (t.id.isEmpty() || t.type != QStringLiteral("curriculum")) {
+        return false;
+    }
+
+    const QVariantMap meta = m_courseMetas.value(resolvedCid);
+    const int totalDays = qMax(1, meta.value(QStringLiteral("totalDays"), 30).toInt());
+    const int oldDay = t.content.value(QStringLiteral("current_day"), 1).toInt();
+
+    t.content[QStringLiteral("course_id")] = resolvedCid;
+    t.content[QStringLiteral("language")] = meta.value(QStringLiteral("language"));
+    t.content[QStringLiteral("course_level")] = meta.value(QStringLiteral("level"));
+    t.content[QStringLiteral("total_days")] = totalDays;
+    if (resetToDayOne || oldDay < 1 || oldDay > totalDays) {
+        t.content[QStringLiteral("current_day")] = 1;
+    }
+
+    if (!saveTask(t)) {
+        return false;
+    }
+    logExecution(t.id,
+                 QStringLiteral("课程体系切换：%1").arg(meta.value(QStringLiteral("courseName")).toString()),
+                 QStringLiteral("已绑定至 %1（当前进度 Day %2/%3）")
+                     .arg(meta.value(QStringLiteral("levelLabel")).toString())
+                     .arg(t.content.value(QStringLiteral("current_day")).toInt())
+                     .arg(totalDays),
+                 QStringLiteral("INFO"));
+    return true;
+}
+
+bool AgentService::saveCurriculumCourse(const QVariantMap &courseData) {
+    const QString cid = courseData.value(QStringLiteral("courseId")).toString().trimmed();
+    if (cid.isEmpty()) return false;
+
+    const QString nowStr = QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+    {
+        QMutexLocker locker(&m_mutex);
+        QSqlDatabase db = QSqlDatabase::database(m_connectionName);
+        QSqlQuery q(db);
+        q.prepare(QStringLiteral(
+            "INSERT INTO curriculum_courses "
+            "(course_id, language, level, level_label, course_name, description, total_days, stages_json, sort_order, is_builtin, created_at, updated_at) "
+            "VALUES (:cid, :lang, :lvl, :lbl, :cname, :desc, :days, :stages, :sort, :builtin, :ts, :ts) "
+            "ON CONFLICT(course_id) DO UPDATE SET "
+            "language=excluded.language, level=excluded.level, level_label=excluded.level_label, "
+            "course_name=excluded.course_name, description=excluded.description, total_days=excluded.total_days, "
+            "stages_json=excluded.stages_json, sort_order=excluded.sort_order, updated_at=excluded.updated_at;"
+        ));
+        q.bindValue(QStringLiteral(":cid"), cid);
+        q.bindValue(QStringLiteral(":lang"), courseData.value(QStringLiteral("language"), QStringLiteral("custom")).toString());
+        q.bindValue(QStringLiteral(":lvl"), courseData.value(QStringLiteral("level"), QStringLiteral("beginner")).toString());
+        q.bindValue(QStringLiteral(":lbl"), courseData.value(QStringLiteral("levelLabel"), QStringLiteral("初级")).toString());
+        q.bindValue(QStringLiteral(":cname"), courseData.value(QStringLiteral("courseName"), cid).toString());
+        q.bindValue(QStringLiteral(":desc"), courseData.value(QStringLiteral("description")).toString());
+        q.bindValue(QStringLiteral(":days"), courseData.value(QStringLiteral("totalDays"), 30).toInt());
+        QJsonArray stagesArr;
+        for (const QVariant &v : courseData.value(QStringLiteral("stages")).toList()) {
+            stagesArr.append(QJsonObject::fromVariantMap(v.toMap()));
+        }
+        q.bindValue(QStringLiteral(":stages"), QString::fromUtf8(QJsonDocument(stagesArr).toJson(QJsonDocument::Compact)));
+        q.bindValue(QStringLiteral(":sort"), courseData.value(QStringLiteral("sortOrder"), 100).toInt());
+        q.bindValue(QStringLiteral(":builtin"), courseData.value(QStringLiteral("isBuiltin"), false).toBool() ? 1 : 0);
+        q.bindValue(QStringLiteral(":ts"), nowStr);
+        if (!q.exec()) {
+            Logger::error(QStringLiteral("Failed to save curriculum course %1: %2").arg(cid, q.lastError().text()));
+            return false;
+        }
+    }
+    return reloadCurriculumFromDatabase();
+}
+
+bool AgentService::saveCurriculumTopic(const QString &courseId, const QVariantMap &topicData) {
+    const QString cid = courseId.trimmed();
+    const int day = topicData.value(QStringLiteral("day")).toInt();
+    if (cid.isEmpty() || day < 1) return false;
+
+    {
+        QMutexLocker locker(&m_mutex);
+        QSqlDatabase db = QSqlDatabase::database(m_connectionName);
+        QSqlQuery q(db);
+        q.prepare(QStringLiteral(
+            "INSERT INTO curriculum_topics "
+            "(course_id, day, stage, title, difficulty, summary, key_points_json, code_example, pitfall_or_interview) "
+            "VALUES (:cid, :day, :stage, :title, :diff, :sum, :kp, :code, :pit) "
+            "ON CONFLICT(course_id, day) DO UPDATE SET "
+            "stage=excluded.stage, title=excluded.title, difficulty=excluded.difficulty, summary=excluded.summary, "
+            "key_points_json=excluded.key_points_json, code_example=excluded.code_example, pitfall_or_interview=excluded.pitfall_or_interview;"
+        ));
+        q.bindValue(QStringLiteral(":cid"), cid);
+        q.bindValue(QStringLiteral(":day"), day);
+        q.bindValue(QStringLiteral(":stage"), topicData.value(QStringLiteral("stage")).toString());
+        q.bindValue(QStringLiteral(":title"), topicData.value(QStringLiteral("title")).toString());
+        q.bindValue(QStringLiteral(":diff"), topicData.value(QStringLiteral("difficulty"), 1).toInt());
+        q.bindValue(QStringLiteral(":sum"), topicData.value(QStringLiteral("summary")).toString());
+        QJsonArray kpArr;
+        for (const QVariant &v : topicData.value(QStringLiteral("key_points")).toList()) {
+            kpArr.append(v.toString());
+        }
+        q.bindValue(QStringLiteral(":kp"), QString::fromUtf8(QJsonDocument(kpArr).toJson(QJsonDocument::Compact)));
+        q.bindValue(QStringLiteral(":code"), topicData.value(QStringLiteral("code_example")).toString());
+        q.bindValue(QStringLiteral(":pit"), topicData.value(QStringLiteral("pitfall_or_interview")).toString());
+        if (!q.exec()) {
+            Logger::error(QStringLiteral("Failed to save curriculum topic %1 day %2: %3").arg(cid).arg(day).arg(q.lastError().text()));
+            return false;
+        }
+    }
+    return reloadCurriculumFromDatabase();
 }
 
 QVariantList AgentService::getCurriculumTopicsForTask(const AgentTask &task) const {
+    QMutexLocker locker(&m_mutex);
     if (task.content.contains(QStringLiteral("curriculum_topics"))) {
         QVariantList vl = task.content.value(QStringLiteral("curriculum_topics")).toList();
         if (!vl.isEmpty()) return vl;
     }
 
-    const QString idLower = task.id.toLower();
-    const QString nameLower = task.name.toLower();
-    const QString msgLower = task.content.value(QStringLiteral("message")).toString().toLower();
-    const QString promptLower = task.content.value(QStringLiteral("prompt")).toString().toLower();
-    const QString curId = task.content.value(QStringLiteral("curriculum_id")).toString().toLower();
-
-    if (idLower.contains(QStringLiteral("rust")) ||
-        nameLower.contains(QStringLiteral("rust")) ||
-        msgLower.contains(QStringLiteral("rust")) ||
-        promptLower.contains(QStringLiteral("rust")) ||
-        curId.contains(QStringLiteral("rust"))) {
-        return m_curriculums.value(QStringLiteral("rust"));
+    const QString cid = resolveCourseIdForTask(task);
+    if (cid.isEmpty()) {
+        return QVariantList();
     }
-
-    return m_curriculums.value(QStringLiteral("cpp"), m_curriculumTopics);
+    if (m_curriculums.contains(cid)) {
+        return m_curriculums.value(cid);
+    }
+    return m_curriculumTopics;
 }
 
 QVariantList AgentService::getCurriculumTopicsForAgent(const QString &agentId) const {
-    if (agentId.isEmpty() || agentId == QStringLiteral("cpp_daily_master") || agentId == QStringLiteral("cpp")) {
-        return m_curriculums.value(QStringLiteral("cpp"), m_curriculumTopics);
-    }
-    if (agentId.contains(QStringLiteral("rust"), Qt::CaseInsensitive)) {
-        return m_curriculums.value(QStringLiteral("rust"));
+    QMutexLocker locker(&m_mutex);
+    if (m_curriculums.contains(agentId)) {
+        return m_curriculums.value(agentId);
     }
     AgentTask t = getTask(agentId);
     if (!t.id.isEmpty()) {
         return getCurriculumTopicsForTask(t);
     }
-    return m_curriculumTopics;
+    const QString cid = resolveCurriculumCourseId(agentId);
+    return m_curriculums.value(cid, m_curriculumTopics);
 }
 
 void AgentService::seedDefaultAgents() {
@@ -399,6 +879,9 @@ void AgentService::seedDefaultAgents() {
         defaultCpp.createdAt = QDateTime::currentDateTime();
 
         QVariantMap content;
+        content["course_id"] = QStringLiteral("cpp_beginner");
+        content["language"] = QStringLiteral("cpp");
+        content["course_level"] = QStringLiteral("beginner");
         content["current_day"] = 1;
         content["total_days"] = 30;
         content["repeat_when_finished"] = false;
@@ -409,6 +892,36 @@ void AgentService::seedDefaultAgents() {
         saveTask(defaultCpp);
         Logger::info(QStringLiteral("Seeded default Agent: %1 scheduled at %2")
             .arg(defaultCpp.name, defaultCpp.scheduleRule));
+    }
+}
+
+void AgentService::migrateLegacyCurriculums() {
+    const QVector<AgentTask> tasks = allTasks();
+    for (AgentTask t : tasks) {
+        if (t.type != QStringLiteral("curriculum")) {
+            continue;
+        }
+        if (t.content.contains(QStringLiteral("curriculum_topics"))) {
+            continue;
+        }
+        const QString curCid = t.content.value(QStringLiteral("course_id")).toString().trimmed();
+        if (!curCid.isEmpty() && m_courseMetas.contains(curCid)) {
+            continue;
+        }
+        const QString resolvedCid = resolveCourseIdForTask(t);
+        if (!m_courseMetas.contains(resolvedCid)) {
+            continue;
+        }
+        const QVariantMap meta = m_courseMetas.value(resolvedCid);
+        t.content[QStringLiteral("course_id")] = resolvedCid;
+        t.content[QStringLiteral("language")] = meta.value(QStringLiteral("language"));
+        t.content[QStringLiteral("course_level")] = meta.value(QStringLiteral("level"));
+        if (!t.content.contains(QStringLiteral("total_days"))) {
+            t.content[QStringLiteral("total_days")] = meta.value(QStringLiteral("totalDays"), 30).toInt();
+        }
+        if (saveTask(t)) {
+            Logger::info(QStringLiteral("Backfilled curriculum metadata for task %1 -> %2").arg(t.id, resolvedCid));
+        }
     }
 }
 
@@ -919,13 +1432,14 @@ void AgentService::advanceCurriculum(const QString &id) {
 void AgentService::setCurriculumDay(const QString &id, int day) {
     AgentTask t = getTask(id);
     if (!t.id.isEmpty() && t.type == QStringLiteral("curriculum")) {
-        t.content["current_day"] = qBound(1, day, 30);
+        const int totalDays = qMax(1, curriculumTotalDays(id));
+        t.content["current_day"] = qBound(1, day, totalDays);
         saveTask(t);
     }
 }
 
 QVariantMap AgentService::getCurriculumTopic(int day) const {
-    return getCurriculumTopic(QStringLiteral("cpp"), day);
+    return getCurriculumTopic(QStringLiteral("cpp_beginner"), day);
 }
 
 QVariantMap AgentService::getCurriculumTopic(const QString &agentId, int day) const {
@@ -945,51 +1459,50 @@ QString AgentService::getCurriculumWechatSummaryMarkdown(const QString &agentId)
     QMutexLocker locker(&m_mutex);
     QVariantList topics = getCurriculumTopicsForAgent(agentId);
     if (topics.isEmpty()) {
-        return QStringLiteral("⚠️ 未找到 30 天课程大纲数据");
+        return QStringLiteral("⚠️ 未找到课程大纲数据");
     }
 
-    bool isRust = agentId.contains(QStringLiteral("rust"), Qt::CaseInsensitive);
-    if (!isRust) {
-        AgentTask t = getTask(agentId);
-        if (!t.id.isEmpty() && (t.name.contains("Rust", Qt::CaseInsensitive) || t.id.contains("rust", Qt::CaseInsensitive))) {
-            isRust = true;
-        }
-    }
+    const QVariantMap meta = getCurriculumCourseMeta(agentId);
+    const QString lang = meta.value(QStringLiteral("language")).toString().toLower();
+    const QString levelLabel = meta.value(QStringLiteral("levelLabel")).toString();
+    const QString courseName = meta.value(QStringLiteral("courseName")).toString();
+    const QString description = meta.value(QStringLiteral("description")).toString();
+    const int totalDays = topics.size();
+    const QVariantList stages = meta.value(QStringLiteral("stages")).toList();
+
+    const QString headerTitle = !courseName.isEmpty()
+        ? QStringLiteral("%1·全景知识大纲").arg(courseName)
+        : ((lang == QStringLiteral("rust")) ? QStringLiteral("Rust %1天阶梯路线·全景知识大纲").arg(totalDays)
+                                            : QStringLiteral("C++ %1天核心知识阶梯通关·全景知识大纲").arg(totalDays));
 
     QString md;
     QTextStream out(&md);
 
-    if (isRust) {
-        out << QStringLiteral("# 🚀【收藏级】Rust 30天从入门到学通 (含两大实战项目)·全景知识大纲\n\n");
-        out << QStringLiteral("> 📌 **导语**：\n");
-        out << QStringLiteral("> 本技术路线专为攻坚 Rust 内存安全、零成本抽象与高并发系统开发的工程师量身定制。涵盖**所有权与借用检查、复合类型与模式匹配、Trait特征多态、生命周期标注、智能指针、无畏并发与 Tokio 异步编程**，并最终完整落地**Mini-Ripgrep 多线程搜索工具**与**Mini-Redis 异步高并发内存服务**两大工业级实战项目！建议**星标收藏**，开启每日技术打卡！\n\n");
-        out << QStringLiteral("---\n\n");
-        out << QStringLiteral("## 🗺️ 30天五大阶梯成长路线总览\n\n");
-        out << QStringLiteral("| 阶梯阶段 | 周期规划 | 核心攻坚方向 | 典型代表主题 |\n");
-        out << QStringLiteral("| :--- | :--- | :--- | :--- |\n");
-        out << QStringLiteral("| **第一阶段** | Day 01 - Day 07 | 语言基石与所有权内存模型 | Cargo工程规范、不可变性、所有权转移、借用规则、切片内存布局 |\n");
-        out << QStringLiteral("| **第二阶段** | Day 08 - Day 14 | 复合类型与健壮错误处理 | HashMap底细、Option/Result、泛型单态化、Trait特征、动态分发、生命周期标注 |\n");
-        out << QStringLiteral("| **第三阶段** | Day 15 - Day 21 | 高级特征与智能指针基石 | Fn闭包三剑客、惰性迭代器、Box堆分配、Deref/Drop、Rc/Arc、RefCell内部可变性 |\n");
-        out << QStringLiteral("| **第四阶段** | Day 22 - Day 26 | 无畏并发与异步编程 | 原生线程与move闭包、mpsc通道通信、Arc<Mutex>并发锁、Send/Sync契约、Tokio异步栈 |\n");
-        out << QStringLiteral("| **第五阶段** | Day 27 - Day 30 | 宏系统与两大实战项目 | 声明式宏、Unsafe与FFI、实战一:Mini-Ripgrep搜索器、实战二:Mini-Redis缓存服务 |\n\n");
-        out << QStringLiteral("---\n\n");
-    } else {
-        out << QStringLiteral("# 🚀【收藏级】C++ 30天核心知识阶梯通关·全景知识大纲\n\n");
-        out << QStringLiteral("> 📌 **导语**：\n");
-        out << QStringLiteral("> 本技术路线专为攻坚现代 C++ 底层内核与高性能架构的开发者量身定制。涵盖**虚拟内存分区、面向对象本质与虚表机制、C++11~20现代核心特性、泛型模板与STL底层剖析，以及高并发多线程与极致性能调优**。每日专注一个深度知识点，30天系统构筑不可动摇的底层技术壁垒！建议**星标收藏**，开启每日技术打卡！\n\n");
-        out << QStringLiteral("---\n\n");
-        out << QStringLiteral("## 🗺️ 30天五大阶梯成长路线总览\n\n");
-        out << QStringLiteral("| 阶梯阶段 | 周期规划 | 核心攻坚方向 | 典型代表主题 |\n");
-        out << QStringLiteral("| :--- | :--- | :--- | :--- |\n");
-        out << QStringLiteral("| **第一阶段** | Day 01 - Day 07 | 底层内存与指针引用基石 | 虚拟内存分区、引用底层、const不变性、内存对齐 |\n");
-        out << QStringLiteral("| **第二阶段** | Day 08 - Day 14 | 面向对象本质与资源管理 (RAII) | 虚函数表底层、菱形继承、RAII哲学、四种类型转换 |\n");
-        out << QStringLiteral("| **第三阶段** | Day 15 - Day 21 | 现代 C++ 核心：移动语义与智能指针 | 右值引用与转发、智能指针底层、Lambda与类型推导 |\n");
-        out << QStringLiteral("| **第四阶段** | Day 22 - Day 26 | 泛型编程、模板与 STL 底层机制 | 模板元编程、特化偏特化、SFINAE、STL容器底层与失效 |\n");
-        out << QStringLiteral("| **第五阶段** | Day 27 - Day 30 | 并发编程、C++20 新特性与极致调优 | 多线程原子操作、无锁队列、C++20协程与性能剖析 |\n\n");
-        out << QStringLiteral("---\n\n");
+    out << QStringLiteral("# 🚀【收藏级】%1\n\n").arg(headerTitle);
+    if (!levelLabel.isEmpty()) {
+        out << QStringLiteral("> 🏷️ **课程级别**：%1  |  **总周期**：%2 天  \n").arg(levelLabel).arg(totalDays);
+    }
+    out << QStringLiteral("> 📌 **导语**：\n");
+    out << QStringLiteral("> %1 每日专注一个深度知识点，%2天系统构筑硬核技术壁垒！建议**星标收藏**，开启每日技术打卡！\n\n")
+               .arg(description.isEmpty() ? QStringLiteral("本技术路线专为系统开发者打造。") : description)
+               .arg(totalDays);
+    out << QStringLiteral("---\n\n");
+
+    if (!stages.isEmpty()) {
+        out << QStringLiteral("## 🗺️ %1天五大阶梯成长路线总览\n\n").arg(totalDays);
+        out << QStringLiteral("| 阶梯阶段 | 周期规划 | 核心攻坚方向 |\n");
+        out << QStringLiteral("| :--- | :--- | :--- |\n");
+        for (const QVariant &sv : stages) {
+            const QVariantMap st = sv.toMap();
+            const int stNum = st.value(QStringLiteral("stage")).toInt();
+            const QString stName = st.value(QStringLiteral("name")).toString();
+            const QString stDays = st.value(QStringLiteral("days")).toString();
+            out << QStringLiteral("| **第 %1 阶段** | %2 | %3 |\n").arg(stNum).arg(stDays, stName);
+        }
+        out << QStringLiteral("\n---\n\n");
     }
 
-    out << QStringLiteral("## 📅 30天逐日通关知识大纲详解\n\n");
+    out << QStringLiteral("## 📅 %1天逐日通关知识大纲详解\n\n").arg(totalDays);
 
     QString currentStage;
     for (int i = 0; i < topics.size(); ++i) {
@@ -1037,7 +1550,7 @@ QString AgentService::getCurriculumWechatSummaryMarkdown(const QString &agentId)
 }
 
 QString AgentService::getCurriculumDayWechatMarkdown(int day) const {
-    return getCurriculumDayWechatMarkdown(QStringLiteral("cpp"), day);
+    return getCurriculumDayWechatMarkdown(QStringLiteral("cpp_beginner"), day);
 }
 
 QString AgentService::getCurriculumDayWechatMarkdown(const QString &agentId, int day) const {
@@ -1056,15 +1569,15 @@ QString AgentService::getCurriculumDayWechatMarkdown(const QString &agentId, int
     QString code = topic.value(QStringLiteral("code_example")).toString();
     QString pitfall = topic.value(QStringLiteral("pitfall_or_interview")).toString();
 
-    bool isRust = agentId.contains(QStringLiteral("rust"), Qt::CaseInsensitive);
-    if (!isRust) {
-        AgentTask t = getTask(agentId);
-        if (!t.id.isEmpty() && (t.name.contains("Rust", Qt::CaseInsensitive) || t.id.contains("rust", Qt::CaseInsensitive))) {
-            isRust = true;
-        }
-    }
+    const QVariantMap meta = getCurriculumCourseMeta(agentId);
+    const QString lang = meta.value(QStringLiteral("language")).toString().toLower();
+    const QString levelLabel = meta.value(QStringLiteral("levelLabel")).toString();
+    const bool isRust = (lang == QStringLiteral("rust"));
 
-    QString coursePrefix = isRust ? QStringLiteral("Rust 30天通关") : QStringLiteral("C++ 30天通关");
+    QString langTitle = isRust ? QStringLiteral("Rust") : QStringLiteral("C++");
+    QString coursePrefix = levelLabel.isEmpty()
+        ? QStringLiteral("%1 %2天通关").arg(langTitle).arg(topics.size())
+        : QStringLiteral("%1 %2 %3天通关").arg(langTitle, levelLabel).arg(topics.size());
     QString codeLang = isRust ? QStringLiteral("rust") : QStringLiteral("cpp");
 
     QString dayStr = QStringLiteral("%1").arg(day, 2, 10, QLatin1Char('0'));
@@ -1524,12 +2037,29 @@ void AgentService::executeTask(AgentTask &task, bool forced) {
 
     if (task.type == QStringLiteral("curriculum")) {
         QVariantList topics = getCurriculumTopicsForTask(task);
+        const QString courseId = resolveCourseIdForTask(task);
+        const QVariantMap courseMeta = getCurriculumCourseMeta(courseId);
+        const QString courseName = courseMeta.value(QStringLiteral("courseName")).toString();
+        const QString level = courseMeta.value(QStringLiteral("level")).toString();
+        const QString levelLabel = courseMeta.value(QStringLiteral("levelLabel")).toString();
+        const QString courseLang = courseMeta.value(QStringLiteral("language")).toString().toLower();
+        const bool isRust = (courseLang == QStringLiteral("rust"))
+                         || task.name.contains(QStringLiteral("Rust"), Qt::CaseInsensitive)
+                         || task.id.contains(QStringLiteral("rust"), Qt::CaseInsensitive);
+
         int totalDays = topics.size() > 0 ? topics.size() : task.content.value(QStringLiteral("total_days"), 30).toInt();
         int curDay = task.content.value(QStringLiteral("current_day"), 1).toInt();
 
+        notification[QStringLiteral("courseId")] = courseId;
+        notification[QStringLiteral("courseName")] = courseName;
+        notification[QStringLiteral("language")] = courseLang;
+        notification[QStringLiteral("level")] = level;
+        notification[QStringLiteral("levelLabel")] = levelLabel;
+
         if (curDay > totalDays) {
-            notification["title"] = QStringLiteral("🎉 恭喜！【%1】30天知识与实战项目已全部学完！").arg(task.name);
-            notification["summary"] = QStringLiteral("您已达成整整 %1 天阶梯通关，已掌握从入门到工业级实战项目落地的完整能力。").arg(totalDays);
+            const QString courseTag = levelLabel.isEmpty() ? task.name : QStringLiteral("%1 (%2)").arg(task.name, levelLabel);
+            notification["title"] = QStringLiteral("🎉 恭喜！【%1】%2天知识与实战项目已全部学完！").arg(courseTag).arg(totalDays);
+            notification["summary"] = QStringLiteral("您已达成整整 %1 天阶梯通关，可随时切换至下一难度级别继续进阶学习。").arg(totalDays);
             notification["day"] = curDay;
             notification["totalDays"] = totalDays;
             notification["isCompleted"] = true;
@@ -1558,8 +2088,10 @@ void AgentService::executeTask(AgentTask &task, bool forced) {
 
             // 写入本地 Markdown 学习笔记
             const QString notesDir = learningNotesDir();
-            bool isRust = (task.name.contains("Rust", Qt::CaseInsensitive) || task.id.contains("rust", Qt::CaseInsensitive));
             QString prefix = isRust ? QStringLiteral("Rust") : QStringLiteral("C++");
+            if (!levelLabel.isEmpty()) {
+                prefix += QLatin1Char('_') + levelLabel;
+            }
             QString safeName = QStringLiteral("%1_%2").arg(prefix, title);
             safeName.replace(QRegularExpression(QStringLiteral(R"([\/*?:"<>| ])")), QStringLiteral("_"));
             const QString notePath = QDir(notesDir).filePath(QStringLiteral("Day_%1_%2.md").arg(QString::number(curDay).rightJustified(2, '0'), safeName));
@@ -1570,6 +2102,9 @@ void AgentService::executeTask(AgentTask &task, bool forced) {
                 out.setEncoding(QStringConverter::Utf8);
                 out << "# " << notification["title"].toString() << "\n\n";
                 out << "- **所属任务**：" << task.name << "\n";
+                if (!courseName.isEmpty()) {
+                    out << "- **课程体系**：" << courseName << (levelLabel.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(levelLabel)) << "\n";
+                }
                 out << "- **所属阶段**：" << stage << "\n";
                 out << "- **难度等级**：" << notification["stars"].toString() << " (" << diff << "/5)\n";
                 out << "- **推送时间**：" << now.toString("yyyy-MM-dd HH:mm:ss") << "\n";

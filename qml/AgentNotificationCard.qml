@@ -15,6 +15,9 @@ Window {
     property string agentId: ""
     property string agentName: ""
     property string agentType: "curriculum"
+    property string courseId: ""
+    property string courseName: ""
+    property string levelLabel: ""
     property string cardTitle: "C++ 核心知识点推送"
     property string stage: "第一阶段：底层内存基石"
     property string summary: ""
@@ -45,30 +48,47 @@ Window {
         root.y = scrH - root.height - 24
     }
 
+    function applyNotification(data) {
+        if (!data) return
+        root.agentId = data.agentId || ""
+        root.agentName = data.agentName || ""
+        root.agentType = data.agentType || "curriculum"
+        root.courseId = data.courseId || ""
+        root.courseName = data.courseName || ""
+        root.levelLabel = data.levelLabel || ""
+        root.cardTitle = data.title || "任务提醒"
+        root.stage = data.stage || ""
+        root.summary = data.summary || ""
+        root.day = data.day || 1
+        root.totalDays = data.totalDays || 30
+        root.stars = data.stars || "⭐"
+        root.codeSnippet = data.codeSnippet || ""
+        root.pitfall = data.pitfall || ""
+        root.notePath = data.notePath || ""
+        root.keyPoints = data.keyPoints || []
+        root.projects = data.projects || []
+        root.taskMode = data.taskMode || ""
+        root.isCompleted = !!data.isCompleted
+
+        root.visible = true
+        root.updatePosition()
+        root.raise()
+        root.requestActivate()
+    }
+
+    Component.onCompleted: {
+        if (bridge && bridge.takePendingAgentNotification) {
+            var pending = bridge.takePendingAgentNotification()
+            if (pending && pending.title) {
+                applyNotification(pending)
+            }
+        }
+    }
+
     Connections {
         target: bridge
         function onAgentNotificationTriggered(data) {
-            root.agentId = data.agentId || ""
-            root.agentName = data.agentName || ""
-            root.agentType = data.agentType || "curriculum"
-            root.cardTitle = data.title || "任务提醒"
-            root.stage = data.stage || ""
-            root.summary = data.summary || ""
-            root.day = data.day || 1
-            root.totalDays = data.totalDays || 30
-            root.stars = data.stars || "⭐"
-            root.codeSnippet = data.codeSnippet || ""
-            root.pitfall = data.pitfall || ""
-            root.notePath = data.notePath || ""
-            root.keyPoints = data.keyPoints || []
-            root.projects = data.projects || []
-            root.taskMode = data.taskMode || ""
-            root.isCompleted = !!data.isCompleted
-
-            root.visible = true
-            root.updatePosition()
-            root.raise()
-            root.requestActivate()
+            root.applyNotification(data)
         }
     }
 
@@ -122,22 +142,42 @@ Window {
                         Layout.alignment: Qt.AlignVCenter
                     }
 
-                    Column {
+                    ColumnLayout {
                         Layout.fillWidth: true
                         Layout.alignment: Qt.AlignVCenter
                         spacing: 2
 
-                        Row {
+                        RowLayout {
+                            Layout.fillWidth: true
                             spacing: 6
                             Text {
-                                text: (root.agentId === "cpp_daily_master") ? "C++ 核心内功进阶" : root.agentName
-                                color: (root.agentId === "cpp_daily_master") ? "#F5C842" : "#8AB4F8"
+                                Layout.fillWidth: true
+                                elide: Text.ElideRight
+                                text: (root.agentType === "curriculum" && root.courseName.length > 0) ? root.courseName : ((root.agentId === "cpp_daily_master") ? "C++ 核心内功进阶" : root.agentName)
+                                color: (root.agentType === "curriculum") ? "#F5C842" : "#8AB4F8"
                                 font.pixelSize: 11
                                 font.bold: true
                             }
                             Rectangle {
+                                visible: root.agentType === "curriculum" && root.levelLabel.length > 0
+                                implicitHeight: 16
+                                radius: 3
+                                color: "#222538"
+                                border.color: "#4F547A"
+                                border.width: 1
+                                implicitWidth: lvlBadgeText.implicitWidth + 8
+                                Text {
+                                    id: lvlBadgeText
+                                    anchors.centerIn: parent
+                                    text: root.levelLabel
+                                    color: "#A7F3D0"
+                                    font.pixelSize: 9
+                                    font.bold: true
+                                }
+                            }
+                            Rectangle {
                                 visible: root.agentType === "curriculum" && !root.isCompleted
-                                height: 16
+                                implicitHeight: 16
                                 radius: 3
                                 color: "#2C2517"
                                 border.color: "#80661A"
@@ -146,7 +186,7 @@ Window {
                                 Text {
                                     id: badgeText
                                     anchors.centerIn: parent
-                                    text: (root.agentId === "cpp_daily_master") ? ("Day " + root.day + "/" + root.totalDays + " " + root.stars) : ("Day " + root.day + "/" + root.totalDays)
+                                    text: "Day " + root.day + "/" + root.totalDays + (root.stars.length > 0 ? (" " + root.stars) : "")
                                     color: "#FFD700"
                                     font.pixelSize: 9
                                     font.bold: true
@@ -532,8 +572,8 @@ Window {
 
                 // AI 智能问答与延伸
                 Button {
-                    visible: (root.agentId === "cpp_daily_master") || (root.summary && root.summary.length > 0)
-                    text: (root.agentId === "cpp_daily_master") ? "🤖 AI 延伸问答" : "🤖 调用 AI 深度解答"
+                    visible: (root.agentType === "curriculum") || (root.summary && root.summary.length > 0)
+                    text: (root.agentType === "curriculum") ? "🤖 AI 延伸问答" : "🤖 调用 AI 深度解答"
                     font.pixelSize: 11
                     contentItem: Text {
                         text: parent.text
@@ -551,9 +591,9 @@ Window {
                     }
                     onClicked: {
                         if (bridge) {
-                            if (root.agentId === "cpp_daily_master") {
-                                var ctx = "【课题】" + root.cardTitle + " (阶段: " + root.stage + "，难度: " + root.stars + ")\n【核心概述】" + root.summary
-                                bridge.openAgentChatWindow("请针对该核心考点，深入解析其底层内存模型与编译器实现机制，并给出 2 个工业级经典踩坑避坑案例。", ctx)
+                            if (root.agentType === "curriculum" && root.codeSnippet.length > 0) {
+                                var ctx = "【课题】" + root.cardTitle + " (课程: " + (root.courseName || root.agentName) + " · 阶段: " + root.stage + "，难度: " + root.stars + ")\n【核心概述】" + root.summary
+                                bridge.openAgentChatWindow("请针对该核心考点，深入解析其底层内存模型与运行实现机制，并给出 2 个工业级经典踩坑避坑案例。", ctx)
                             } else {
                                 var askPrompt = root.summary
                                 if (root.agentType === "curriculum") {

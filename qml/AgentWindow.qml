@@ -77,8 +77,13 @@ Window {
     property var previewTopic: null
 
     property int previewDay: 1
-    property string currentCurriculumAgentId: "cpp_daily_master"
-    property string currentCurriculumName: "C++ 30天知识体系阶梯通关"
+    property var curriculumCourses: []
+    property string currentCourseLanguage: "cpp"
+    property string currentCourseLevel: "beginner"
+    property string currentCurriculumAgentId: "cpp_beginner"
+    property string boundCurriculumAgentId: "cpp_daily_master"
+    property string currentCurriculumName: "C++ 初级 · 核心知识点 30 天阶梯通关路线"
+    property int currentCurriculumTotalDays: 30
 
 
 
@@ -130,7 +135,103 @@ Window {
 
     }
 
+    function reloadCourses() {
+        if (bridge && bridge.getCurriculumCourses) {
+            curriculumCourses = bridge.getCurriculumCourses("")
+        }
+    }
 
+    function getCourseMetaById(cid) {
+        for (var i = 0; i < curriculumCourses.length; ++i) {
+            if (curriculumCourses[i].courseId === cid) return curriculumCourses[i]
+        }
+        if (bridge && bridge.getCurriculumCourseMeta) {
+            return bridge.getCurriculumCourseMeta(cid)
+        }
+        return null
+    }
+
+    function findMatchingCurriculumTask(lang) {
+        var targetLang = (lang || "cpp").toLowerCase()
+        var i
+        if (root.boundCurriculumAgentId && root.boundCurriculumAgentId.length > 0) {
+            for (i = 0; i < root.taskList.length; ++i) {
+                var bt = root.taskList[i]
+                if (bt.id === root.boundCurriculumAgentId && bt.type === "curriculum" && !(bt.content && bt.content.course_id === "custom")) {
+                    var bMeta = (bridge && bridge.getCurriculumCourseMeta) ? bridge.getCurriculumCourseMeta(bt.id) : null
+                    var bLang = (bMeta && bMeta.language) ? bMeta.language.toLowerCase() : ((bt.name && bt.name.toLowerCase().indexOf("rust") !== -1) ? "rust" : "cpp")
+                    if (bLang === targetLang) return bt
+                }
+            }
+        }
+        for (i = 0; i < root.taskList.length; ++i) {
+            var t = root.taskList[i]
+            if (t.type === "curriculum" && !(t.content && t.content.course_id === "custom")) {
+                var tMeta = (bridge && bridge.getCurriculumCourseMeta) ? bridge.getCurriculumCourseMeta(t.id) : null
+                var tLang = (tMeta && tMeta.language) ? tMeta.language.toLowerCase() : ((t.name && t.name.toLowerCase().indexOf("rust") !== -1) ? "rust" : "cpp")
+                if (tLang === targetLang) return t
+            }
+        }
+        return null
+    }
+
+    function selectCurriculumCourse(lang, level, keepDay) {
+        var l = (lang || "cpp").toLowerCase()
+        var lv = (level || "beginner").toLowerCase()
+        root.currentCourseLanguage = l
+        root.currentCourseLevel = lv
+        var cid = l + "_" + lv
+        var meta = getCourseMetaById(cid)
+        root.currentCurriculumAgentId = cid
+        if (meta && meta.courseName) {
+            root.currentCurriculumName = meta.courseName
+            root.currentCurriculumTotalDays = Math.max(1, meta.totalDays || 30)
+        } else {
+            root.currentCurriculumName = (l === "rust" ? "Rust " : "C++ ") + (lv === "advanced" ? "高级" : (lv === "intermediate" ? "中级" : "初级")) + " 30天课程"
+            root.currentCurriculumTotalDays = 30
+        }
+        var matched = findMatchingCurriculumTask(l)
+        root.boundCurriculumAgentId = matched ? matched.id : ""
+        loadPreviewDay(keepDay ? root.previewDay : 1)
+    }
+
+    function openCurriculumForTask(taskData) {
+        if (!taskData) return
+        root.boundCurriculumAgentId = taskData.id
+        var isCustom = (taskData.content && taskData.content.course_id === "custom")
+        var meta = (!isCustom && bridge && bridge.getCurriculumCourseMeta) ? bridge.getCurriculumCourseMeta(taskData.id) : null
+        if (meta && meta.courseId) {
+            root.currentCourseLanguage = meta.language || "cpp"
+            root.currentCourseLevel = meta.level || "beginner"
+            root.currentCurriculumAgentId = meta.courseId
+            root.currentCurriculumName = meta.courseName || taskData.name
+            root.currentCurriculumTotalDays = Math.max(1, meta.totalDays || 30)
+        } else {
+            root.currentCurriculumAgentId = taskData.id
+            root.currentCurriculumName = taskData.name
+            root.currentCurriculumTotalDays = (taskData.content && taskData.content.total_days) ? Math.max(1, taskData.content.total_days) : 30
+        }
+        var curDay = (taskData.content && taskData.content.current_day) ? taskData.content.current_day : 1
+        root.sidePanelTab = 0
+        root.sidePanelOpen = true
+        root.loadPreviewDay(curDay)
+    }
+
+    function syncPreviewDayInputText() {
+        if (typeof previewDayInput !== "undefined" && previewDayInput && !previewDayInput.activeFocus) {
+            previewDayInput.text = (root.previewDay < 10 ? "0" : "") + root.previewDay
+        }
+    }
+
+    function commitPreviewDayInput() {
+        if (typeof previewDayInput === "undefined" || !previewDayInput) return
+        var parsed = parseInt(previewDayInput.text.trim(), 10)
+        if (isNaN(parsed)) {
+            syncPreviewDayInputText()
+            return
+        }
+        loadPreviewDay(parsed)
+    }
 
     function loadPreviewDay(day) {
         var total = 30
@@ -138,6 +239,7 @@ Window {
             total = bridge.getCurriculumTotalDaysForAgent(root.currentCurriculumAgentId)
             if (total <= 0) total = 30
         }
+        root.currentCurriculumTotalDays = total
         previewDay = Math.max(1, Math.min(total, day))
         if (bridge) {
             if (bridge.getCurriculumTopicForAgent) {
@@ -146,6 +248,7 @@ Window {
                 previewTopic = bridge.getCurriculumTopic(previewDay)
             }
         }
+        syncPreviewDayInputText()
     }
 
 
@@ -201,9 +304,11 @@ Window {
 
     Component.onCompleted: {
 
+        reloadCourses()
+
         reloadTasks()
 
-        loadPreviewDay(1)
+        selectCurriculumCourse("cpp", "beginner", false)
 
     }
 
@@ -223,8 +328,17 @@ Window {
 
             root.requestActivate()
 
+            root.reloadCourses()
+
             root.reloadTasks()
 
+        }
+
+        function onCurriculumsUpdated() {
+            root.reloadCourses()
+            if (root.sidePanelOpen && root.sidePanelTab === 0) {
+                root.loadPreviewDay(root.previewDay)
+            }
         }
 
         function onAgentTasksUpdated() {
@@ -773,6 +887,13 @@ Window {
 
                     delegate: Rectangle {
 
+                        id: taskCardItem
+                        property var taskData: modelData
+                        property bool isCustomCourse: (modelData.type === "curriculum") && (modelData.content && modelData.content.course_id === "custom")
+                        property var courseMeta: (modelData.type === "curriculum" && !isCustomCourse && bridge && bridge.getCurriculumCourseMeta)
+                                                 ? bridge.getCurriculumCourseMeta(modelData.id)
+                                                 : null
+
                         width: agentListView.width - 24
 
                         anchors.horizontalCenter: parent.horizontalCenter
@@ -833,15 +954,15 @@ Window {
 
                                         anchors.centerIn: parent
 
-                                        text: (modelData.id === "cpp_daily_master")
-                                            ? "📚 C++ 通关课程"
-                                            : ((modelData.type === "curriculum")
-                                                ? "📚 阶梯式课程"
-                                                : ((modelData.type === "command")
-                                                    ? "💻 脚本监控"
-                                                    : ((modelData.type === "ai_agent" || modelData.type === "smart_task")
-                                                        ? ((modelData.content && modelData.content.task_mode === "github_trending") ? "🔥 开源项目雷达" : "🤖 AI 智能 Agent")
-                                                        : "⏰ 纯定时提醒")))
+                                        text: (modelData.type === "curriculum")
+                                            ? ((taskCardItem.courseMeta && taskCardItem.courseMeta.courseId)
+                                                ? ((taskCardItem.courseMeta.language === "rust" ? "🦀 Rust · " : "📘 C++ · ") + (taskCardItem.courseMeta.levelLabel || "初级"))
+                                                : "📚 阶梯式课程")
+                                            : ((modelData.type === "command")
+                                                ? "💻 脚本监控"
+                                                : ((modelData.type === "ai_agent" || modelData.type === "smart_task")
+                                                    ? ((modelData.content && modelData.content.task_mode === "github_trending") ? "🔥 开源项目雷达" : "🤖 AI 智能 Agent")
+                                                    : "⏰ 纯定时提醒"))
 
                                         color: (modelData.type === "curriculum") ? "#FFD700" : ((modelData.type === "command") ? "#6EE7B7" : ((modelData.type === "ai_agent" || modelData.type === "smart_task") ? "#5CE1E6" : "#93C5FD"))
 
@@ -1101,6 +1222,73 @@ Window {
 
                                 }
 
+                                // 课程级别快速自由切换 (初级 / 中级 / 高级)
+                                RowLayout {
+                                    visible: modelData.type === "curriculum" && !taskCardItem.isCustomCourse && !!(taskCardItem.courseMeta && taskCardItem.courseMeta.courseId)
+                                    Layout.fillWidth: true
+                                    Layout.topMargin: 4
+                                    spacing: 6
+
+                                    Text {
+                                        text: "当前教程:"
+                                        color: "#8E8EA0"
+                                        font.pixelSize: 10
+                                    }
+
+                                    Repeater {
+                                        model: [
+                                            { "lvl": "beginner",     "lbl": "🌱 初级" },
+                                            { "lvl": "intermediate", "lbl": "⚡ 中级" },
+                                            { "lvl": "advanced",     "lbl": "🔥 高级" }
+                                        ]
+                                        delegate: Rectangle {
+                                            property bool isCurrent: taskCardItem.courseMeta && (taskCardItem.courseMeta.level === modelData.lvl)
+                                            height: 20
+                                            radius: 4
+                                            implicitWidth: cardLvlText.implicitWidth + 12
+                                            color: isCurrent ? "#3B3014" : (cardLvlMouse.containsMouse ? "#282A3A" : "#151621")
+                                            border.color: isCurrent ? "#FFD700" : (cardLvlMouse.containsMouse ? "#525573" : "#2D2F42")
+                                            border.width: 1
+
+                                            Text {
+                                                id: cardLvlText
+                                                anchors.centerIn: parent
+                                                text: modelData.lbl
+                                                color: isCurrent ? "#FFD700" : "#B0B2C7"
+                                                font.pixelSize: 10
+                                                font.bold: isCurrent
+                                            }
+
+                                            MouseArea {
+                                                id: cardLvlMouse
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: {
+                                                    if (!bridge || !bridge.setCurriculumTaskCourse || isCurrent) return
+                                                    var tid = taskCardItem.taskData ? taskCardItem.taskData.id : ""
+                                                    var lang = (taskCardItem.courseMeta && taskCardItem.courseMeta.language) ? taskCardItem.courseMeta.language : "cpp"
+                                                    var targetCid = lang + "_" + modelData.lvl
+                                                    if (tid && bridge.setCurriculumTaskCourse(tid, targetCid, true)) {
+                                                        root.reloadTasks()
+                                                        if (root.sidePanelOpen && root.sidePanelTab === 0 && root.boundCurriculumAgentId === tid) {
+                                                            root.selectCurriculumCourse(lang, modelData.lvl, false)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Text {
+                                        text: taskCardItem.courseMeta ? ("· " + (taskCardItem.courseMeta.courseName || "")) : ""
+                                        color: "#7E8096"
+                                        font.pixelSize: 10
+                                        elide: Text.ElideRight
+                                        Layout.fillWidth: true
+                                    }
+                                }
+
                             }
 
 
@@ -1111,6 +1299,10 @@ Window {
                                 text: (modelData.type === "curriculum")
                                     ? (function() {
                                         var cDay = (modelData.content && modelData.content.current_day) ? modelData.content.current_day : 1;
+                                        var tDays = (modelData.content && modelData.content.total_days) ? modelData.content.total_days : 30;
+                                        if (cDay > tDays) {
+                                            return "🎉 本阶段 (" + (taskCardItem.courseMeta ? (taskCardItem.courseMeta.levelLabel || "") : "") + ") " + tDays + "天课程已完成 · 点击上方级别可无缝切换进阶！";
+                                        }
                                         var top = bridge ? bridge.getCurriculumTopicForAgent(modelData.id, cDay) : null;
                                         var titleStr = (top && top.title) ? top.title : (modelData.content && modelData.content.prompt ? modelData.content.prompt : "");
                                         return "今日课题 (Day " + (cDay < 10 ? "0" : "") + cDay + "): " + titleStr;
@@ -1302,12 +1494,7 @@ Window {
                                         border.width: 1
                                     }
                                     onClicked: {
-                                        root.currentCurriculumAgentId = modelData.id
-                                        root.currentCurriculumName = modelData.name
-                                        var curDay = modelData.content && modelData.content.current_day ? modelData.content.current_day : 1
-                                        root.sidePanelTab = 0
-                                        root.sidePanelOpen = true
-                                        root.loadPreviewDay(curDay)
+                                        root.openCurriculumForTask(modelData)
                                     }
                                 }
 
@@ -1330,16 +1517,19 @@ Window {
                                         border.width: 1
                                     }
                                     onClicked: {
-                                        root.currentCurriculumAgentId = modelData.id
-                                        root.currentCurriculumName = modelData.name
+                                        root.openCurriculumForTask(modelData)
                                         root.sidePanelTab = 1
                                         root.sidePanelOpen = true
                                         root.loadNotesList()
                                         var curDay = modelData.content && modelData.content.current_day ? modelData.content.current_day : 1
                                         var dayPrefix = "Day_" + (curDay < 10 ? "0" : "") + curDay
+                                        var isRust = taskCardItem.courseMeta ? (taskCardItem.courseMeta.language === "rust") : (modelData.name.indexOf("Rust") !== -1)
+                                        var lvlLbl = taskCardItem.courseMeta ? (taskCardItem.courseMeta.levelLabel || "") : ""
                                         for (var ni = 0; ni < root.noteFiles.length; ++ni) {
                                             var nf = root.noteFiles[ni]
-                                            if (nf.indexOf(dayPrefix) !== -1 && (modelData.name.indexOf("Rust") !== -1 ? nf.indexOf("Rust") !== -1 : nf.indexOf("Rust") === -1)) {
+                                            if (nf.indexOf(dayPrefix) !== -1
+                                                && (isRust ? nf.indexOf("Rust") !== -1 : nf.indexOf("Rust") === -1)
+                                                && (lvlLbl.length === 0 || nf.indexOf(lvlLbl) !== -1 || lvlLbl === "初级")) {
                                                 root.selectedNoteFile = nf
                                                 root.loadSelectedNote()
                                                 break
@@ -1412,7 +1602,15 @@ Window {
 
                                         resetModalAgentId = modelData.id
 
-                                        resetDayValue = modelData.content && modelData.content.current_day ? modelData.content.current_day : 1
+                                        var totDays = (bridge && bridge.getCurriculumTotalDaysForAgent) ? Math.max(1, bridge.getCurriculumTotalDaysForAgent(modelData.id)) : 30
+                                        root.resetMaxDays = totDays
+
+                                        var curD = modelData.content && modelData.content.current_day ? modelData.content.current_day : 1
+                                        root.resetDayValue = Math.max(1, Math.min(totDays, curD))
+
+                                        if (typeof resetDayInput !== "undefined" && resetDayInput) {
+                                            resetDayInput.text = (root.resetDayValue < 10 ? "0" : "") + root.resetDayValue
+                                        }
 
                                         resetModal.visible = true
 
@@ -2148,55 +2346,154 @@ Window {
                     spacing: 10
                     Layout.margins: 14
 
-                    // 课程体系选择切换器 (C++ / Rust / 自定义课程)
-                    RowLayout {
+                    // 课程体系与难度级别选择切换器 (C++ / Rust × 初级 / 中级 / 高级)
+                    ColumnLayout {
                         Layout.fillWidth: true
-                        spacing: 8
-                        Text {
-                            text: "当前课程:"
-                            color: "#8E8EA0"
-                            font.pixelSize: 11
-                            font.bold: true
-                        }
-                        ComboBox {
-                            id: curriculumSelectorCombo
+                        spacing: 6
+
+                        RowLayout {
                             Layout.fillWidth: true
-                            model: {
-                                var list = [{ name: "📘 C++ 30天核心知识阶梯通关", id: "cpp_daily_master" }]
-                                for (var i = 0; i < root.taskList.length; ++i) {
-                                    var t = root.taskList[i]
-                                    if (t.id !== "cpp_daily_master" && (t.type === "curriculum" || (t.name && t.name.toLowerCase().indexOf("rust") !== -1))) {
-                                        var icon = (t.name && t.name.toLowerCase().indexOf("rust") !== -1) ? "🦀 " : "📚 "
-                                        list.push({ name: icon + t.name, id: t.id })
+                            spacing: 6
+
+                            Text {
+                                text: "课程:"
+                                color: "#8E8EA0"
+                                font.pixelSize: 11
+                                font.bold: true
+                            }
+
+                            // 语言切换 (C++ / Rust)
+                            Repeater {
+                                model: [
+                                    { "lang": "cpp",  "lbl": "📘 C++" },
+                                    { "lang": "rust", "lbl": "🦀 Rust" }
+                                ]
+                                delegate: Rectangle {
+                                    property bool active: root.currentCourseLanguage === modelData.lang && root.currentCurriculumAgentId.indexOf(modelData.lang + "_") === 0
+                                    implicitHeight: 26
+                                    radius: 4
+                                    implicitWidth: langPillTxt.implicitWidth + 14
+                                    color: active ? "#242F47" : (langPillMouse.containsMouse ? "#282A3A" : "#1B1C28")
+                                    border.color: active ? "#60A5FA" : (langPillMouse.containsMouse ? "#4D506B" : "#303245")
+                                    border.width: 1
+
+                                    Text {
+                                        id: langPillTxt
+                                        anchors.centerIn: parent
+                                        text: modelData.lbl
+                                        color: active ? "#FFFFFF" : "#B4B6CC"
+                                        font.pixelSize: 11
+                                        font.bold: active
+                                    }
+
+                                    MouseArea {
+                                        id: langPillMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: root.selectCurriculumCourse(modelData.lang, root.currentCourseLevel, false)
                                     }
                                 }
-                                var hasRust = false
-                                for (var j = 0; j < list.length; ++j) {
-                                    if (list[j].id.toLowerCase().indexOf("rust") !== -1 || list[j].name.toLowerCase().indexOf("rust") !== -1) {
-                                        hasRust = true
-                                        break
+                            }
+
+                            Rectangle { implicitWidth: 1; implicitHeight: 16; color: "#2F3144" }
+
+                            // 级别自由切换 (初级 / 中级 / 高级)
+                            Repeater {
+                                model: [
+                                    { "lvl": "beginner",     "lbl": "🌱 初级" },
+                                    { "lvl": "intermediate", "lbl": "⚡ 中级" },
+                                    { "lvl": "advanced",     "lbl": "🔥 高级" }
+                                ]
+                                delegate: Rectangle {
+                                    property bool active: root.currentCourseLevel === modelData.lvl && (root.currentCurriculumAgentId === root.currentCourseLanguage + "_" + modelData.lvl)
+                                    implicitHeight: 26
+                                    radius: 4
+                                    implicitWidth: lvlPillTxt.implicitWidth + 14
+                                    color: active ? "#3D3214" : (lvlPillMouse.containsMouse ? "#2A2B3D" : "#1B1C28")
+                                    border.color: active ? "#FFD700" : (lvlPillMouse.containsMouse ? "#6B5A24" : "#303245")
+                                    border.width: 1
+
+                                    Text {
+                                        id: lvlPillTxt
+                                        anchors.centerIn: parent
+                                        text: modelData.lbl
+                                        color: active ? "#FFD700" : "#B8BACF"
+                                        font.pixelSize: 11
+                                        font.bold: active
+                                    }
+
+                                    MouseArea {
+                                        id: lvlPillMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: root.selectCurriculumCourse(root.currentCourseLanguage, modelData.lvl, false)
                                     }
                                 }
-                                if (!hasRust) {
-                                    list.push({ name: "🦀 Rust 30天从入门到精通 (大纲)", id: "rust_30days" })
-                                }
-                                return list
                             }
-                            textRole: "name"
-                            valueRole: "id"
-                            currentIndex: {
-                                for (var i = 0; i < count; ++i) {
-                                    var item = model[i]
-                                    if (item && item.id === root.currentCurriculumAgentId) return i
-                                }
-                                return 0
+
+                            Item { Layout.fillWidth: true }
+                        }
+
+                        // 课程名与推送任务绑定状态条
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            Text {
+                                text: "🗄️ " + root.currentCurriculumName
+                                color: "#D0D2E6"
+                                font.pixelSize: 11
+                                font.bold: true
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
                             }
-                            onActivated: function(index) {
-                                var item = model[index]
-                                if (item) {
-                                    root.currentCurriculumAgentId = item.id
-                                    root.currentCurriculumName = item.name
-                                    root.loadPreviewDay(1)
+
+                            // 绑定 / 切换 / 新建任务快捷按钮
+                            Rectangle {
+                                id: bindActionRect
+                                property var matchedTask: root.findMatchingCurriculumTask(root.currentCourseLanguage)
+                                property var matchedMeta: (matchedTask && bridge && bridge.getCurriculumCourseMeta) ? bridge.getCurriculumCourseMeta(matchedTask.id) : null
+                                property bool isAlreadyBound: !!(matchedTask && matchedMeta && matchedMeta.courseId === root.currentCurriculumAgentId)
+                                visible: root.currentCurriculumAgentId.indexOf("cpp_") === 0 || root.currentCurriculumAgentId.indexOf("rust_") === 0
+                                implicitHeight: 22
+                                radius: 4
+                                implicitWidth: bindActionText.implicitWidth + 12
+                                color: bindActionRect.isAlreadyBound ? "#13291E" : (bindActionMouse.containsMouse ? "#453816" : "#292211")
+                                border.color: bindActionRect.isAlreadyBound ? "#2E7D46" : "#A68221"
+                                border.width: 1
+
+                                Text {
+                                    id: bindActionText
+                                    anchors.centerIn: parent
+                                    text: bindActionRect.isAlreadyBound
+                                        ? ("✓ 已绑定「" + bindActionRect.matchedTask.name + "」")
+                                        : (bindActionRect.matchedTask ? ("📌 切换「" + bindActionRect.matchedTask.name + "」至此级") : "➕ 设为每日推送任务")
+                                    color: bindActionRect.isAlreadyBound ? "#6EE7B7" : "#FFD700"
+                                    font.pixelSize: 10
+                                    font.bold: true
+                                }
+
+                                MouseArea {
+                                    id: bindActionMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: bindActionRect.isAlreadyBound ? Qt.ArrowCursor : Qt.PointingHandCursor
+                                    onClicked: {
+                                        if (bindActionRect.isAlreadyBound) return
+                                        if (bindActionRect.matchedTask && bridge && bridge.setCurriculumTaskCourse) {
+                                            if (bridge.setCurriculumTaskCourse(bindActionRect.matchedTask.id, root.currentCurriculumAgentId, true)) {
+                                                root.boundCurriculumAgentId = bindActionRect.matchedTask.id
+                                                root.reloadTasks()
+                                                wechatNoticeText.text = "✅ 已将任务「" + bindActionRect.matchedTask.name + "」切换至 " + root.currentCurriculumName + " (从 Day 01 开始)！"
+                                                wechatNoticeText.visible = true
+                                                timerHideWechatNotice.restart()
+                                            }
+                                        } else {
+                                            root.openAddCurriculumDialog(root.currentCourseLanguage, root.currentCourseLevel, 1, root.currentCurriculumName)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2211,7 +2508,7 @@ Window {
 
 
 
-                        // 自定义主题风天数 Stepper: ◀ Day 01 / 30 ▶
+                        // 自定义主题风天数 Stepper (支持手动输入): ◀ Day [01] / 30 ▶
 
                         RowLayout {
 
@@ -2277,31 +2574,93 @@ Window {
 
                             Rectangle {
 
-                                height: 28
+                                id: dayInputPill
 
-                                width: 105
+                                Layout.preferredHeight: 28
+
+                                Layout.preferredWidth: 118
 
                                 radius: 4
 
-                                color: "#141520"
+                                color: previewDayInput.activeFocus ? "#1B1D2C" : "#141520"
 
-                                border.color: "#3F4259"
+                                border.color: previewDayInput.activeFocus ? "#FFD700" : (dayPillHover.containsMouse ? "#6B5A24" : "#3F4259")
 
                                 border.width: 1
 
-
+                                MouseArea {
+                                    id: dayPillHover
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.IBeamCursor
+                                    ToolTip.visible: containsMouse && !previewDayInput.activeFocus
+                                    ToolTip.text: "点击手动输入天数 (1-" + root.currentCurriculumTotalDays + ")，按 Enter 跳转"
+                                    onClicked: previewDayInput.forceActiveFocus()
+                                }
 
                                 RowLayout {
 
                                     anchors.centerIn: parent
 
-                                    spacing: 4
+                                    spacing: 3
 
                                     Text { text: "Day"; color: "#8E8EA0"; font.pixelSize: 11 }
 
-                                    Text { text: (root.previewDay < 10 ? "0" : "") + root.previewDay; color: "#FFD700"; font.pixelSize: 12; font.bold: true }
+                                    Rectangle {
+                                        Layout.preferredWidth: 30
+                                        Layout.preferredHeight: 20
+                                        radius: 3
+                                        color: previewDayInput.activeFocus ? "#25283D" : "#1C1E2E"
+                                        border.color: previewDayInput.activeFocus ? "#FFD700" : "#2F3248"
+                                        border.width: 1
 
-                                    Text { text: "/ " + ((bridge && bridge.getCurriculumTotalDaysForAgent) ? Math.max(1, bridge.getCurriculumTotalDaysForAgent(root.currentCurriculumAgentId)) : 30); color: "#8E8EA0"; font.pixelSize: 11 }
+                                        TextInput {
+                                            id: previewDayInput
+                                            objectName: "previewDayInput"
+                                            anchors.fill: parent
+                                            color: "#FFD700"
+                                            font.pixelSize: 12
+                                            font.bold: true
+                                            horizontalAlignment: Text.AlignHCenter
+                                            verticalAlignment: Text.AlignVCenter
+                                            selectByMouse: true
+                                            maximumLength: 3
+                                            inputMethodHints: Qt.ImhDigitsOnly
+                                            validator: IntValidator { bottom: 1; top: Math.max(1, root.currentCurriculumTotalDays) }
+                                            text: "01"
+                                            Component.onCompleted: root.syncPreviewDayInputText()
+                                            onActiveFocusChanged: {
+                                                if (activeFocus) {
+                                                    text = String(root.previewDay)
+                                                    selectAll()
+                                                } else {
+                                                    root.commitPreviewDayInput()
+                                                }
+                                            }
+                                            onAccepted: {
+                                                root.commitPreviewDayInput()
+                                                previewDayInput.focus = false
+                                            }
+                                            Keys.onEscapePressed: {
+                                                text = (root.previewDay < 10 ? "0" : "") + root.previewDay
+                                                previewDayInput.focus = false
+                                            }
+                                            Keys.onUpPressed: {
+                                                var nextD = Math.min(root.currentCurriculumTotalDays, root.previewDay + 1)
+                                                root.loadPreviewDay(nextD)
+                                                text = String(root.previewDay)
+                                                selectAll()
+                                            }
+                                            Keys.onDownPressed: {
+                                                var prevD = Math.max(1, root.previewDay - 1)
+                                                root.loadPreviewDay(prevD)
+                                                text = String(root.previewDay)
+                                                selectAll()
+                                            }
+                                        }
+                                    }
+
+                                    Text { text: "/ " + root.currentCurriculumTotalDays; color: "#8E8EA0"; font.pixelSize: 11 }
 
                                 }
 
@@ -2331,7 +2690,7 @@ Window {
 
                                     text: "▶"
 
-                                    color: (root.previewDay < 30) ? (nextDayMouse.containsMouse ? "#FFD700" : "#E0E0ED") : "#555566"
+                                    color: (root.previewDay < root.currentCurriculumTotalDays) ? (nextDayMouse.containsMouse ? "#FFD700" : "#E0E0ED") : "#555566"
 
                                     font.pixelSize: 11
 
@@ -2347,11 +2706,11 @@ Window {
 
                                     hoverEnabled: true
 
-                                    cursorShape: (root.previewDay < 30) ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                    cursorShape: (root.previewDay < root.currentCurriculumTotalDays) ? Qt.PointingHandCursor : Qt.ArrowCursor
 
                                     onClicked: {
 
-                                        if (root.previewDay < 30) {
+                                        if (root.previewDay < root.currentCurriculumTotalDays) {
 
                                             root.loadPreviewDay(root.previewDay + 1)
 
@@ -3059,9 +3418,26 @@ Window {
 
                             onClicked: {
 
+                                root.commitPreviewDayInput()
                                 if (bridge) {
 
-                                    bridge.setCurriculumDay(root.currentCurriculumAgentId, root.previewDay); root.reloadTasks()
+                                    var targetTask = root.findMatchingCurriculumTask(root.currentCourseLanguage)
+                                    if (targetTask) {
+                                        var targetMeta = bridge.getCurriculumCourseMeta ? bridge.getCurriculumCourseMeta(targetTask.id) : null
+                                        if (!targetMeta || targetMeta.courseId !== root.currentCurriculumAgentId) {
+                                            if (bridge.setCurriculumTaskCourse) {
+                                                bridge.setCurriculumTaskCourse(targetTask.id, root.currentCurriculumAgentId, false)
+                                            }
+                                        }
+                                        bridge.setCurriculumDay(targetTask.id, root.previewDay)
+                                        root.boundCurriculumAgentId = targetTask.id
+                                        root.reloadTasks()
+                                        wechatNoticeText.text = "✅ 已将「" + targetTask.name + "」进度设为 " + root.currentCurriculumName + " · Day " + (root.previewDay < 10 ? "0" : "") + root.previewDay + "！"
+                                        wechatNoticeText.visible = true
+                                        timerHideWechatNotice.restart()
+                                    } else {
+                                        root.openAddCurriculumDialog(root.currentCourseLanguage, root.currentCourseLevel, root.previewDay, root.currentCurriculumName)
+                                    }
 
                                 }
 
@@ -3153,14 +3529,22 @@ Window {
 
                             onClicked: {
 
+                                root.commitPreviewDayInput()
                                 if (bridge && root.previewTopic) {
 
+                                    var cMeta = bridge.getCurriculumCourseMeta ? bridge.getCurriculumCourseMeta(root.currentCurriculumAgentId) : null
                                     var fakeNotif = {
 
-                                        "agentId": root.currentCurriculumAgentId,
+                                        "agentId": root.boundCurriculumAgentId || root.currentCurriculumAgentId,
                                         "agentName": root.currentCurriculumName || "30天阶梯通关体系",
 
                                         "agentType": "curriculum",
+
+                                        "courseId": root.currentCurriculumAgentId,
+                                        "courseName": (cMeta && cMeta.courseName) ? cMeta.courseName : root.currentCurriculumName,
+                                        "language": (cMeta && cMeta.language) ? cMeta.language : root.currentCourseLanguage,
+                                        "level": (cMeta && cMeta.level) ? cMeta.level : root.currentCourseLevel,
+                                        "levelLabel": (cMeta && cMeta.levelLabel) ? cMeta.levelLabel : "",
 
                                         "title": "Day " + (root.previewDay < 10 ? "0" : "") + root.previewDay + ": " + root.previewTopic.title,
 
@@ -3172,7 +3556,7 @@ Window {
 
                                         "day": root.previewDay,
 
-                                        "totalDays": 30,
+                                        "totalDays": root.currentCurriculumTotalDays,
 
                                         "difficulty": root.previewTopic.difficulty || 1,
 
@@ -3295,6 +3679,7 @@ Window {
                                 color: parent.hovered ? "#F5C842" : "#E5B842"
                             }
                             onClicked: {
+                                root.commitPreviewDayInput()
                                 if (!root.previewTopic) return
                                 var md = bridge
                                     ? (bridge.getCurriculumDayWechatMarkdownForAgent
@@ -4103,11 +4488,23 @@ Window {
 
     property string editTaskId: ""
     property var editingTaskData: null
+    property string editCurriculumLang: "cpp"
+    property string editCurriculumLevel: "beginner"
+
+    function suggestedCurriculumTaskName(lang, lvl) {
+        var cid = lang + "_" + lvl
+        var meta = getCourseMetaById(cid)
+        if (meta && meta.courseName) return meta.courseName
+        return (lang === "rust" ? "Rust " : "C++ ") + (lvl === "advanced" ? "高级" : (lvl === "intermediate" ? "中级" : "初级")) + " 30天阶梯实战"
+    }
 
     function openAddDialog() {
         isEditing = false
         editingTaskData = null
         editTaskId = "agent_" + Date.now().toString(36)
+        editCurriculumLang = "cpp"
+        editCurriculumLevel = "beginner"
+        inputCurriculumStartDay.text = "1"
         inputName.text = "新 AI 智能任务"
         typeCombo.currentIndex = 0
         aiModeCombo.currentIndex = 0
@@ -4120,6 +4517,15 @@ Window {
         taskModal.visible = true
     }
 
+    function openAddCurriculumDialog(lang, level, startDay, defaultName) {
+        openAddDialog()
+        editCurriculumLang = lang || "cpp"
+        editCurriculumLevel = level || "beginner"
+        typeCombo.currentIndex = 1
+        inputCurriculumStartDay.text = String(Math.max(1, startDay || 1))
+        inputName.text = defaultName || suggestedCurriculumTaskName(editCurriculumLang, editCurriculumLevel)
+    }
+
     function openEditDialog(data) {
         isEditing = true
         editingTaskData = data
@@ -4129,6 +4535,22 @@ Window {
         else if (data.type === "command") typeCombo.currentIndex = 2
         else if (data.type === "reminder") typeCombo.currentIndex = 3
         else typeCombo.currentIndex = 0
+
+        if (data.type === "curriculum") {
+            if (data.content && data.content.course_id === "custom") {
+                editCurriculumLang = "custom"
+                editCurriculumLevel = "beginner"
+            } else {
+                var cMeta = (bridge && bridge.getCurriculumCourseMeta) ? bridge.getCurriculumCourseMeta(data.id) : null
+                editCurriculumLang = (cMeta && cMeta.language) ? cMeta.language : ((data.content && data.content.language) ? data.content.language : "cpp")
+                editCurriculumLevel = (cMeta && cMeta.level) ? cMeta.level : ((data.content && data.content.course_level) ? data.content.course_level : "beginner")
+            }
+            inputCurriculumStartDay.text = (data.content && data.content.current_day !== undefined) ? String(data.content.current_day) : "1"
+        } else {
+            editCurriculumLang = "cpp"
+            editCurriculumLevel = "beginner"
+            inputCurriculumStartDay.text = "1"
+        }
 
         var tMode = (data.content && data.content.task_mode) ? data.content.task_mode : ""
         if (tMode === "github_trending") aiModeCombo.currentIndex = 1
@@ -4180,7 +4602,7 @@ Window {
 
             width: 560
 
-            height: Math.min(root.height - 20, (typeCombo.currentIndex === 0 ? 560 : 460))
+            height: Math.min(root.height - 20, (typeCombo.currentIndex === 0 ? 560 : (typeCombo.currentIndex === 1 ? 545 : 460)))
 
             anchors.centerIn: parent
 
@@ -4331,8 +4753,130 @@ Window {
                             "⏰ 纯定时提醒 (到点仅原样弹窗提示)"
                         ]
 
+                        onActivated: {
+                            if (currentIndex === 1 && !root.isEditing && (inputName.text === "新 AI 智能任务" || inputName.text.trim() === "")) {
+                                inputName.text = root.suggestedCurriculumTaskName(root.editCurriculumLang, root.editCurriculumLevel)
+                            }
+                        }
+
                     }
 
+                }
+
+                // 课程系列与级别选择 (仅 curriculum 显示)
+                ColumnLayout {
+                    visible: typeCombo.currentIndex === 1
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Text { text: "课程系列:"; color: "#C0C1D4"; font.pixelSize: 12; width: 70 }
+
+                        Repeater {
+                            model: [
+                                { "lang": "cpp",    "lbl": "📘 C++" },
+                                { "lang": "rust",   "lbl": "🦀 Rust" },
+                                { "lang": "custom", "lbl": "📚 自定义" }
+                            ]
+                            delegate: Rectangle {
+                                property bool active: root.editCurriculumLang === modelData.lang
+                                height: 26
+                                radius: 4
+                                implicitWidth: modLangTxt.implicitWidth + 14
+                                color: active ? "#242F47" : (modLangMouse.containsMouse ? "#282A3A" : "#14151E")
+                                border.color: active ? "#60A5FA" : "#333547"
+                                border.width: 1
+
+                                Text {
+                                    id: modLangTxt
+                                    anchors.centerIn: parent
+                                    text: modelData.lbl
+                                    color: active ? "#FFFFFF" : "#B0B2C7"
+                                    font.pixelSize: 11
+                                    font.bold: active
+                                }
+
+                                MouseArea {
+                                    id: modLangMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        root.editCurriculumLang = modelData.lang
+                                        if (!root.isEditing && modelData.lang !== "custom") {
+                                            inputName.text = root.suggestedCurriculumTaskName(root.editCurriculumLang, root.editCurriculumLevel)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        Text { text: "起始天:"; color: "#C0C1D4"; font.pixelSize: 11 }
+                        TextField {
+                            id: inputCurriculumStartDay
+                            Layout.preferredWidth: 48
+                            color: "#FFD700"
+                            font.bold: true
+                            horizontalAlignment: Text.AlignHCenter
+                            text: "1"
+                            validator: IntValidator { bottom: 1; top: 30 }
+                            background: Rectangle { radius: 4; color: "#14151E"; border.color: "#333547" }
+                        }
+                    }
+
+                    RowLayout {
+                        visible: root.editCurriculumLang !== "custom"
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Text { text: "课程级别:"; color: "#C0C1D4"; font.pixelSize: 12; width: 70 }
+
+                        Repeater {
+                            model: [
+                                { "lvl": "beginner",     "lbl": "🌱 初级 (入门内功)" },
+                                { "lvl": "intermediate", "lbl": "⚡ 中级 (工程实战)" },
+                                { "lvl": "advanced",     "lbl": "🔥 高级 (底层架构)" }
+                            ]
+                            delegate: Rectangle {
+                                property bool active: root.editCurriculumLevel === modelData.lvl
+                                height: 26
+                                radius: 4
+                                implicitWidth: modLvlTxt.implicitWidth + 14
+                                color: active ? "#3D3214" : (modLvlMouse.containsMouse ? "#282A3A" : "#14151E")
+                                border.color: active ? "#FFD700" : "#333547"
+                                border.width: 1
+
+                                Text {
+                                    id: modLvlTxt
+                                    anchors.centerIn: parent
+                                    text: modelData.lbl
+                                    color: active ? "#FFD700" : "#B0B2C7"
+                                    font.pixelSize: 11
+                                    font.bold: active
+                                }
+
+                                MouseArea {
+                                    id: modLvlMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        root.editCurriculumLevel = modelData.lvl
+                                        if (!root.isEditing) {
+                                            inputName.text = root.suggestedCurriculumTaskName(root.editCurriculumLang, root.editCurriculumLevel)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Item { Layout.fillWidth: true }
+                    }
                 }
 
                 // AI 智能模式选择 (仅 ai_agent 显示)
@@ -4714,17 +5258,23 @@ Window {
 
                             if (tType === "curriculum") {
 
-                                var curDay = 1
-
                                 var totDay = 30
-
-                                if (root.isEditing && root.editingTaskData && root.editingTaskData.content) {
-
-                                    if (root.editingTaskData.content.current_day !== undefined) curDay = root.editingTaskData.content.current_day
-
-                                    if (root.editingTaskData.content.total_days !== undefined) totDay = root.editingTaskData.content.total_days
-
+                                var cid = (root.editCurriculumLang === "custom") ? "custom" : (root.editCurriculumLang + "_" + root.editCurriculumLevel)
+                                if (cid !== "custom") {
+                                    var cMeta = root.getCourseMetaById(cid)
+                                    if (cMeta && cMeta.totalDays) totDay = Math.max(1, cMeta.totalDays)
+                                    payload.content["course_id"] = cid
+                                    payload.content["language"] = root.editCurriculumLang
+                                    payload.content["course_level"] = root.editCurriculumLevel
+                                } else {
+                                    payload.content["course_id"] = "custom"
+                                    if (root.isEditing && root.editingTaskData && root.editingTaskData.content && root.editingTaskData.content.total_days !== undefined) {
+                                        totDay = root.editingTaskData.content.total_days
+                                    }
                                 }
+
+                                var parsedStartDay = parseInt(inputCurriculumStartDay.text.trim(), 10)
+                                var curDay = (!isNaN(parsedStartDay) && parsedStartDay >= 1) ? Math.min(totDay, parsedStartDay) : 1
 
                                 payload.content["current_day"] = curDay
 
@@ -4795,6 +5345,22 @@ Window {
     property string resetModalAgentId: ""
 
     property int resetDayValue: 1
+    property int resetMaxDays: 30
+
+    function syncResetDayInputText() {
+        if (typeof resetDayInput !== "undefined" && resetDayInput && !resetDayInput.activeFocus) {
+            resetDayInput.text = (root.resetDayValue < 10 ? "0" : "") + root.resetDayValue
+        }
+    }
+
+    function commitResetDayInput() {
+        if (typeof resetDayInput === "undefined" || !resetDayInput) return
+        var parsed = parseInt(resetDayInput.text.trim(), 10)
+        if (!isNaN(parsed)) {
+            root.resetDayValue = Math.max(1, Math.min(root.resetMaxDays, parsed))
+        }
+        syncResetDayInputText()
+    }
 
 
 
@@ -4910,11 +5476,11 @@ Window {
 
 
 
-                Text { text: "设置要学习的进度天数 (1 - 30):"; color: "#B8B9CC"; font.pixelSize: 11 }
+                Text { text: "设置要学习的进度天数 (1 - " + root.resetMaxDays + "):"; color: "#B8B9CC"; font.pixelSize: 11 }
 
 
 
-                // 自定义主题 Stepper
+                // 自定义主题 Stepper (支持手动输入)
 
                 RowLayout {
 
@@ -4960,7 +5526,12 @@ Window {
 
                             cursorShape: (root.resetDayValue > 1) ? Qt.PointingHandCursor : Qt.ArrowCursor
 
-                            onClicked: if (root.resetDayValue > 1) root.resetDayValue--
+                            onClicked: {
+                                if (root.resetDayValue > 1) {
+                                    root.resetDayValue--
+                                    root.syncResetDayInputText()
+                                }
+                            }
 
                         }
 
@@ -4970,19 +5541,23 @@ Window {
 
                     Rectangle {
 
-                        width: 140
+                        Layout.preferredWidth: 148
 
-                        height: 32
+                        Layout.preferredHeight: 32
 
                         radius: 6
 
-                        color: "#14151E"
+                        color: resetDayInput.activeFocus ? "#1B1D2C" : "#14151E"
 
-                        border.color: "#3F4259"
+                        border.color: resetDayInput.activeFocus ? "#FFD700" : "#3F4259"
 
                         border.width: 1
 
-
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.IBeamCursor
+                            onClicked: resetDayInput.forceActiveFocus()
+                        }
 
                         RowLayout {
 
@@ -4992,9 +5567,54 @@ Window {
 
                             Text { text: "第"; color: "#8E8EA0"; font.pixelSize: 12 }
 
-                            Text { text: (root.resetDayValue < 10 ? "0" : "") + root.resetDayValue; color: "#FFD700"; font.pixelSize: 14; font.bold: true }
+                            Rectangle {
+                                Layout.preferredWidth: 34
+                                Layout.preferredHeight: 22
+                                radius: 3
+                                color: resetDayInput.activeFocus ? "#25283D" : "#1C1E2E"
+                                border.color: resetDayInput.activeFocus ? "#FFD700" : "#2F3248"
+                                border.width: 1
 
-                            Text { text: "/ 30 天"; color: "#8E8EA0"; font.pixelSize: 12 }
+                                TextInput {
+                                    id: resetDayInput
+                                    objectName: "resetDayInput"
+                                    anchors.fill: parent
+                                    color: "#FFD700"
+                                    font.pixelSize: 13
+                                    font.bold: true
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                    selectByMouse: true
+                                    maximumLength: 3
+                                    inputMethodHints: Qt.ImhDigitsOnly
+                                    validator: IntValidator { bottom: 1; top: Math.max(1, root.resetMaxDays) }
+                                    text: "01"
+                                    onActiveFocusChanged: {
+                                        if (activeFocus) {
+                                            text = String(root.resetDayValue)
+                                            selectAll()
+                                        } else {
+                                            root.commitResetDayInput()
+                                        }
+                                    }
+                                    onAccepted: {
+                                        root.commitResetDayInput()
+                                        resetDayInput.focus = false
+                                    }
+                                    Keys.onUpPressed: {
+                                        if (root.resetDayValue < root.resetMaxDays) root.resetDayValue++
+                                        text = String(root.resetDayValue)
+                                        selectAll()
+                                    }
+                                    Keys.onDownPressed: {
+                                        if (root.resetDayValue > 1) root.resetDayValue--
+                                        text = String(root.resetDayValue)
+                                        selectAll()
+                                    }
+                                }
+                            }
+
+                            Text { text: "/ " + root.resetMaxDays + " 天"; color: "#8E8EA0"; font.pixelSize: 12 }
 
                         }
 
@@ -5022,7 +5642,7 @@ Window {
 
                             text: "▶"
 
-                            color: (root.resetDayValue < 30) ? "#E5B842" : "#555566"
+                            color: (root.resetDayValue < root.resetMaxDays) ? "#E5B842" : "#555566"
 
                             font.pixelSize: 12
 
@@ -5036,9 +5656,14 @@ Window {
 
                             hoverEnabled: true
 
-                            cursorShape: (root.resetDayValue < 30) ? Qt.PointingHandCursor : Qt.ArrowCursor
+                            cursorShape: (root.resetDayValue < root.resetMaxDays) ? Qt.PointingHandCursor : Qt.ArrowCursor
 
-                            onClicked: if (root.resetDayValue < 30) root.resetDayValue++
+                            onClicked: {
+                                if (root.resetDayValue < root.resetMaxDays) {
+                                    root.resetDayValue++
+                                    root.syncResetDayInputText()
+                                }
+                            }
 
                         }
 
@@ -5080,6 +5705,7 @@ Window {
 
                         onClicked: {
 
+                            root.commitResetDayInput()
                             if (bridge && root.resetModalAgentId) {
 
                                 bridge.setCurriculumDay(root.resetModalAgentId, root.resetDayValue)

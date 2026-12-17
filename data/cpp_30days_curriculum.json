@@ -1,6 +1,9 @@
 {
-  "course_id": "cpp_core_30days",
-  "course_name": "C++ 核心知识点 30 天阶梯通关路线",
+  "course_id": "cpp_beginner",
+  "language": "cpp",
+  "level": "beginner",
+  "level_label": "初级",
+  "course_name": "C++ 初级 · 核心知识点 30 天阶梯通关路线",
   "total_days": 30,
   "description": "从 C++ 底层内存模型、面向对象本质、现代 C++ (C++11/14/17/20) 核心机制到并发与性能调优，30天系统掌握 C++ 核心内功。",
   "stages": [

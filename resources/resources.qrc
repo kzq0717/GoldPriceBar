@@ -18,6 +18,10 @@
             <file alias="qml/AgentAiChatWindow.qml">../qml/AgentAiChatWindow.qml</file>
             <file alias="qml/SimulatedTradesWindow.qml">../qml/SimulatedTradesWindow.qml</file>
             <file alias="data/cpp_30days_curriculum.json">../data/cpp_30days_curriculum.json</file>
+            <file alias="data/cpp_intermediate_30days_curriculum.json">../data/cpp_intermediate_30days_curriculum.json</file>
+            <file alias="data/cpp_advanced_30days_curriculum.json">../data/cpp_advanced_30days_curriculum.json</file>
             <file alias="data/rust_30days_curriculum.json">../data/rust_30days_curriculum.json</file>
+            <file alias="data/rust_intermediate_30days_curriculum.json">../data/rust_intermediate_30days_curriculum.json</file>
+            <file alias="data/rust_advanced_30days_curriculum.json">../data/rust_advanced_30days_curriculum.json</file>
     </qresource>
 </RCC>

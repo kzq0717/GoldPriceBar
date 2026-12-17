@@ -1,6 +1,9 @@
 {
-  "course_id": "rust_master_30days",
-  "course_name": "Rust 30天从入门到学通核心路线 (含两大工业级实战项目)",
+  "course_id": "rust_beginner",
+  "language": "rust",
+  "level": "beginner",
+  "level_label": "初级",
+  "course_name": "Rust 初级 · 30天从入门到学通核心路线 (含两大工业级实战项目)",
   "total_days": 30,
   "description": "专为系统工程师打造的 Rust 30天阶梯进阶：从底层内存安全、所有权借用哲学，到特征泛型、智能指针、并发异步，最后落地两大工业级实战项目。",
   "stages": [

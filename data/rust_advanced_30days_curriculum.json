@@ -1,0 +1,488 @@
+{
+  "course_id": "rust_advanced",
+  "language": "rust",
+  "level": "advanced",
+  "level_label": "高级",
+  "course_name": "Rust 高级 · Unsafe 内核、无锁原语与分布式存储实战",
+  "total_days": 30,
+  "description": "面向 Rust 内核与基础架构工程师：深入 Stacked/Tree Borrows 别名模型与 Miri 检验、手写无锁同步原语与 EBR、Loom 并发验证、过程宏 DSL/FFI/SIMD/no_std、io_uring 与 Thread-per-Core 架构，并完整构建高性能网络框架与分布式 Raft KV 引擎两大硬核项目。",
+  "stages": [
+    {
+      "stage": 1,
+      "name": "内存布局、Stacked Borrows 与 Unsafe 形式化契约",
+      "days": "Day 1 - Day 7"
+    },
+    {
+      "stage": 2,
+      "name": "原子内存序、无锁并发原语与形式化验证",
+      "days": "Day 8 - Day 14"
+    },
+    {
+      "stage": 3,
+      "name": "编译器前端黑盒、FFI 深水区、SIMD 与裸机内核",
+      "days": "Day 15 - Day 21"
+    },
+    {
+      "stage": 4,
+      "name": "io_uring 异步内核、Thread-per-Core 与存储引擎",
+      "days": "Day 22 - Day 26"
+    },
+    {
+      "stage": 5,
+      "name": "两大高级工业级系统项目实战",
+      "days": "Day 27 - Day 30"
+    }
+  ],
+  "topics": [
+    {
+      "day": 1,
+      "stage": "第一阶段：内存布局、Stacked Borrows 与 Unsafe 形式化契约",
+      "title": "类型内存布局深度控制：#[repr(C/transparent/packed/align)] 与零大小类型 ZST 优化",
+      "difficulty": 4,
+      "summary": "掌握 Rust 默认重排布局 (repr(Rust)) 与底层系统 ABI 精确控制的差异，杜绝未对齐解引用 UB。",
+      "key_points": [
+        "#[repr(Rust)] 布局自由度：编译器为最小化对齐填充 (padding) 自由重排字段顺序，并利用枚举空位优化 (Niche Optimization) 把 Option<NonZeroU64> 或 Option<&T> 压缩至仅 8 字节！",
+        "#[repr(C)] 与 #[repr(transparent)]：repr(C) 保持声明序与 C 结构体 ABI 完全一致；repr(transparent) 保证单非零大小成员包装类型与内部成员拥有一模一样的寄存器传参 ABI。",
+        "#[repr(packed)] 致命陷阱：压缩消除所有填充字节后，直接取内部多字节字段的引用 (&packed.field) 属于立即 UB（未对齐引用），读取必须用 ptr::read_unaligned！",
+        "ZST (Zero-Sized Types)：() 与空结构体的分配器必须特殊处理——绝不能向全局 malloc 请求 0 字节，而是直接返回 NonNull::dangling() 对齐哨兵指针！"
+      ],
+      "code_example": "#[repr(C, align(64))]\nstruct CacheAlignedCounter {\n    value: std::sync::atomic::AtomicU64,\n}\n// repr(transparent) 常用于 FFI 新类型包装与安全原子指针转换：\n#[repr(transparent)]\nstruct SafeHandle(std::ptr::NonNull<u8>);",
+      "pitfall_or_interview": "Unsafe 必修第一课：对 #[repr(packed)] 结构体写 println!(\"{}\", s.field)（宏内部悄悄取了 &s.field 引用）在现代 rustc 下已经直接被禁止报错！必须先用 let val = unsafe { std::ptr::addr_of!(s.field).read_unaligned() }; 拷贝到栈上。"
+    },
+    {
+      "day": 2,
+      "stage": "第一阶段：内存布局、Stacked Borrows 与 Unsafe 形式化契约",
+      "title": "MaybeUninit<T> 未初始化内存安全操控、原地初始化与切片批量构建",
+      "difficulty": 4,
+      "summary": "彻底告别废弃危险的 mem::uninitialized()：用 MaybeUninit<T> 安全地原地构造巨型数组与零拷贝 IO 缓冲。",
+      "key_points": [
+        "为什么绝不能产生未初始化值的引用？在 Rust 抽象机中，即使只是创建了一个 bool 或枚举的未初始化值（哪怕还没读它），编译器假设布尔值非 0 即 1 的优化就会立即触发 UB！",
+        "MaybeUninit<T> 免疫机制：向编译器明确声明该内存可能包含任意随机未初始化字节，不会触发无效值优化假设，也不会在离开作用域时自动 Drop。",
+        "高效数组初始化：let mut arr: [MaybeUninit<T>; 1024] = [const { MaybeUninit::uninit() }; 1024]; 逐个 .write(val) 填满后再通过 assume_init() 零拷贝转型！",
+        "Panic 内存泄漏防护：循环初始化数组到第 500 个发生 Panic 时，前 499 个已写入的元素不会自动 Drop！必须借助一个轻量 Guard 结构体追踪已初始化计数并在 Drop 中逐个 assume_init_drop。"
+      ],
+      "code_example": "use std::mem::MaybeUninit;\n\nfn init_array<T, F: FnMut(usize) -> T, const N: usize>(mut f: F) -> [T; N] {\n    let mut buf: [MaybeUninit<T>; N] = [const { MaybeUninit::uninit() }; N];\n    for (i, slot) in buf.iter_mut().enumerate() {\n        slot.write(f(i));\n    }\n    unsafe { buf.as_ptr().cast::<[T; N]>().read() } // 注意或使用 MaybeUninit::array_assume_init\n}",
+      "pitfall_or_interview": "高频排错：在给 MaybeUninit 赋值时千万别写 *slot.as_mut_ptr() = val;！因为普通赋值符号 = 会尝试 Drop 掉左侧原先并未初始化的垃圾内存导致随机崩溃，一定要使用 slot.write(val) 或 ptr::write！"
+    },
+    {
+      "day": 3,
+      "stage": "第一阶段：内存布局、Stacked Borrows 与 Unsafe 形式化契约",
+      "title": "NonNull<T> 协变裸指针、PhantomData 所有权标记与安全集合容器 (MyVec) 实现",
+      "difficulty": 5,
+      "summary": "亲手编写生产级 Vec<T> 底层骨架 (RawVec + Cap/Len)：理解 NonNull、Layout 溢出防线、ZST 兼容与异常安全析构。",
+      "key_points": [
+        "*mut T vs NonNull<T>：原生 *mut T 对 T 是不变的 (Invariant) 且可为空；NonNull<T> 不仅永不为 null 支持 Option 空位压缩，而且对 T 是协变的，是标准库 Box/Vec/Arc 的真正底层基石！",
+        "Layout 计算防溢出：申请字节数必须使用 Layout::array::<T>(cap)? 安全检测 size_of::<T>() * cap <= isize::MAX，防止地址偏移计算 ptr.add(offset) 溢出 isize 上限触发 UB。",
+        "ZST 完美适配：当 size_of::<T>() == 0 时，capacity 永远视为 usize::MAX，绝不真正调用 alloc::alloc / realloc / dealloc，但指针依然保持对齐 (NonNull::dangling())。",
+        "Pop / Drain 顺序安全：先递减 len，再用 ptr::read() 搬出元素，确保即使元素后续析构 panic 也不会引起同一元素二次析构 (Double Drop)。"
+      ],
+      "code_example": "use std::ptr::NonNull;\nuse std::marker::PhantomData;\n\nstruct RawVec<T> {\n    ptr: NonNull<T>,\n    cap: usize,\n    _marker: PhantomData<T>, // 宣示拥有 T 的所有权，启用正确 Drop Check\n}",
+      "pitfall_or_interview": "Rustonomicon 灵魂考点：为什么 Vec::drain 或 Vec::pop 要先 set_len(new_len) 再读取旧元素，或者在析构时逐个 ptr::drop_in_place 之后再 dealloc？核心原则叫“Exception Safety & Leakpocalypse Prevention”：如果中途某个元素 Drop 发生 Panic 栈展开，绝不允许剩下的元素或已移出元素被重复释放！"
+    },
+    {
+      "day": 4,
+      "stage": "第一阶段：内存布局、Stacked Borrows 与 Unsafe 形式化契约",
+      "title": "Stacked Borrows 与 Tree Borrows 别名模型：为什么裸指针和 &mut 混用会触发 UB",
+      "difficulty": 5,
+      "summary": "深入 Rust 最前沿形式化内存模型：哪怕没有并发数据竞争，单线程下裸指针的非法交错衍生也会破坏编译器别名优化！",
+      "key_points": [
+        "核心洞察：Rust 编译器会给 LLVM 传递 noalias 标记——承诺只要 &mut T 存活，同一块内存绝不会通过任何其他指针别名被读写。",
+        "Stacked Borrows 借用栈模型：每块内存字节关联一个借用权限标签栈。每当通过原指针生成新 &mut T 并重新操作旧指针时，新产生的上层引用标签会立刻被弹出失效 (Popped)！哪怕这个新指针后面并没有解引用，后续再用这个已失效标签的指针依然立刻触发 UB！",
+        "Tree Borrows 演进：相比过于严苛的线性栈，Tree Borrows 将借用关系建模为树状派生结构，允许衍生后但尚未写入的“保留态 (Reserved)”指针容忍一定父节点读取（解决标准库大量真实模式误报）。",
+        "UnsafeCell 唯一豁免门：只有包裹在 UnsafeCell<T> 内部的内存才允许通过共享引用 &T 派生出可写裸指针 .get() 修改内容！"
+      ],
+      "code_example": "// 经典 Stacked Borrows 隐形 UB 案例：\n// let mut x = 10;\n// let p1 = &mut x as *mut i32;\n// let r2 = unsafe { &mut *p1 }; // 压入独占引用 r2，此时旧标签 p1 权限失效了吗？若此时再写 *p1 = 20，再读 *r2 -> r2 已被弹栈失效，直接 UB！\n// 正确习惯：全程保留同一条裸指针链条 (如 addr_of_mut!) 或严格划分唯一有效生命周期区间。",
+      "pitfall_or_interview": "大厂面试神杀：为什么绝对不能把 &T 共享引用强转成 *mut T 再写入数据（即使在单线程确定没人读的时候）？因为除了可能放在只读内存段 segfault 外，&T (非 UnsafeCell) 在 LLVM 眼里带着 readonly + noalias 属性，强行写入是 100% UB！"
+    },
+    {
+      "day": 5,
+      "stage": "第一阶段：内存布局、Stacked Borrows 与 Unsafe 形式化契约",
+      "title": "严格出处 (Strict Provenance) API 与 Miri 解释器检测未定义行为实战",
+      "difficulty": 4,
+      "summary": "告别“整数与指针随意互转”，掌握 Rust 最新 Provenance 指针溯源模型与 Miri 内存安全解释器实操。",
+      "key_points": [
+        "什么是 Provenance (指针出处)？指针不仅包含一个 64 位整数地址值，在编译器内存模型里还附带着“它合法源自哪一次堆/栈内存分配及权限范围”的隐形元数据。",
+        "ptr as usize 再转回指针的危害：一旦整数经算术运算丢掉或混淆了 Provenance，Miri 与 LLVM 可能无法认定新指针有权访问目标对象（尤其指针标记 Tagged Pointer 场景）。",
+        "Strict Provenance 规范 API (Rust 1.84 稳定)：用 ptr.addr() 提取地址（不暴露出处）、ptr.with_addr(new_addr) 在保留原指针出处的前提下仅修改低位 tag bit、map_addr() 优雅处理指针打包！",
+        "Miri 检测武器库：cargo +nightly miri test 逐条解释执行字节码，能抓出越界、未初始化读取、Use-After-Free、内存泄漏以及隐蔽的 Stacked/Tree Borrows 别名冲突。"
+      ],
+      "code_example": "// 使用 Strict Provenance 在对齐指针低位安全打包标记位（如 2-bit Tag）：\n// let ptr: *mut Node = Box::into_raw(Box::new(node));\n// let tagged = ptr.map_addr(|addr| addr | 0b01); // 保留合法 Provenance！\n// let untagged = tagged.map_addr(|addr| addr & !0b11); // 恢复后安全解引用，Miri 100% 通过！",
+      "pitfall_or_interview": "高阶工程实践：如果项目包含大量 Unsafe 或 FFI 代码，务必在 CI 中跑通 cargo miri test（开启 -Zmiri-tree-borrows 或默认检查），Miri 抓出的很多隐藏 UB 在普通编译运行下可能潜伏几年不现身，换一次编译器版本就突然崩溃！"
+    },
+    {
+      "day": 6,
+      "stage": "第一阶段：内存布局、Stacked Borrows 与 Unsafe 形式化契约",
+      "title": "自定义全局分配器 GlobalAlloc 与 Bump/Arena 高性能内存池架构",
+      "difficulty": 4,
+      "summary": "掌握 #[global_allocator] 接管进程全部分配以及定制局部 Bump/Arena 分配器消除请求级堆碎片。",
+      "key_points": [
+        "GlobalAlloc Unsafe Trait：实现 alloc(layout)、dealloc(ptr, layout) 与可选优化的 alloc_zeroed/realloc，严禁在 alloc 内部递归触发依赖全局堆的操作（如 println! 扩容、Box 分配等，否则无限递归爆栈！）。",
+        "Allocator API (allocator_api / bumpalo)：支持给单个集合 Vec::new_in(&arena) 注入轻量级局部指针碰撞分配器，一次请求处理完直接整体回收整个 Arena Chunk，耗时几乎为零。",
+        "对齐向上取整公式：(addr + align - 1) & !(align - 1)（要求 align 必为 2 的幂），Bump 向上或向下（向下递减更省一条指令）碰撞分配指针。",
+        "跨界安全防护：Arena 析构时如果存储了带 Drop 需求的对象（如 String），必须用 bumpalo::boxed::Box 或链表追踪析构函数回调，防止资源泄漏！"
+      ],
+      "code_example": "use std::alloc::{GlobalAlloc, Layout, System};\nuse std::sync::atomic::{AtomicUsize, Ordering};\n\nstruct CountingAlloc;\nstatic ALLOCATED: AtomicUsize = AtomicUsize::new(0);\n\nunsafe impl GlobalAlloc for CountingAlloc {\n    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {\n        ALLOCATED.fetch_add(layout.size(), Ordering::Relaxed);\n        unsafe { System.alloc(layout) }\n    }\n    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {\n        ALLOCATED.fetch_sub(layout.size(), Ordering::Relaxed);\n        unsafe { System.dealloc(ptr, layout) }\n    }\n}",
+      "pitfall_or_interview": "真实踩坑：在自定义 #[global_allocator] 的 alloc 函数内如果直接调了 log::info! 或 std::println!，而日志底层恰好要格式化分配一个 String，就会立即再次重入 alloc 引发瞬间栈溢出死循环！"
+    },
+    {
+      "day": 7,
+      "stage": "第一阶段：内存布局、Stacked Borrows 与 Unsafe 形式化契约",
+      "title": "Panic 异常展开安全 (Exception Safety)、UnwindSafe 与 Pre-poop-your-pants 原则",
+      "difficulty": 4,
+      "summary": "写 Unsafe 代码时时刻假设“任何用户提供的回调 Trait / Drop / Clone 都可能突然 Panic”：构建坚不可摧的状态不变量。",
+      "key_points": [
+        "Panic Safety (Exception Safety) 铁律：Unsafe 代码绝不能留下“破坏了内部不变量（比如未初始化元素、重复指针）的中间态”然后暴露给栈展开 (Stack Unwinding) 的 Drop 函数！",
+        "Pre-poop-your-pants 原则（先弄好安全兜底再干危险活）：比如向 Vec 中间批量插入元素前先把 len 临时调小为已知有效安全前缀，如果中途发生 Panic，残留前半截保证 100% 合法不重复 Drop；全部成功后最后再统一改回完整 len！",
+        "Drop Guard (Scope Guard) 习惯：定义一个局部 struct Guard<'a>(&'a mut State); 实现 Drop 完成回滚修复，正常执行完后调用 mem::forget(guard) 解除，极度简洁抗 Panic。",
+        "std::panic::catch_unwind：用于 FFI 边界或线程池防止子任务 Panic 穿透破坏宿主进程（注意只在 panic=\"unwind\" 有效，不可替代 Result 做常规错误处理）。"
+      ],
+      "code_example": "// 经典的异常安全 Scope Guard 模式：\nstruct DeferRollback<'a>(&'a mut Vec<i32>, usize);\nimpl Drop for DeferRollback<'_> {\n    fn drop(&mut self) { self.0.truncate(self.1); } // 若中途 panic，自动截断回原始合法长度\n}\nfn push_batch(v: &mut Vec<i32>, gen_fn: impl Fn() -> i32) {\n    let guard = DeferRollback(v, v.len());\n    guard.0.push(gen_fn()); // 哪怕这里 panic 也会安全清理\n    std::mem::forget(guard); // 全部顺利完成，取消回滚\n}",
+      "pitfall_or_interview": "高阶面试考点：为什么 mem::forget 是安全函数 (Safe Rust)？因为内存泄露本身不违反内存安全；反过来这意味着你的 Unsafe 代码绝不能依赖“用户一定会调用某个 cleanup() 方法”才能保持内存安全（Leakpocalypse 教训，比如早期 thread::scoped 漏洞）！"
+    },
+    {
+      "day": 8,
+      "stage": "第二阶段：原子内存序、无锁并发原语与形式化验证",
+      "title": "Rust Atomics 内存序深潜：Ordering::Acquire/Release/AcqRel/SeqCst 与 fence",
+      "difficulty": 5,
+      "summary": "精准把控 C++20 同源的 Rust std::sync::atomic 内存模型，消除多余 SeqCst 性能损耗同时杜绝弱内存序乱序漏洞。",
+      "key_points": [
+        "Relaxed：无跨线程同步约束，仅保证该原子变量本身的原子性及单变量修改序 (Modification Order)，非常适合统计计数器、随机种子或只读标志。",
+        "Release / Acquire 配对：写线程先改普通数据再 store(..., Release)；读线程先 load(..., Acquire) 观测到新值后再读普通数据——保证前者完全先于后者可见！",
+        "AcqRel：专门用于 fetch_add / compare_exchange 读改写操作，既读取前面线程 Release 的效果，又把自己之前的写入 Release 给后面线程。",
+        "SeqCst 并非神药：很多人误以为给某个操作单独标 SeqCst 就能保所有变量有序，事实上 SeqCst 只保证所有标了 SeqCst 的操作之间存在单一全局序——若另一端用 Relaxed 照样失灵！"
+      ],
+      "code_example": "use std::sync::atomic::{AtomicBool, Ordering, fence};\nstatic READY: AtomicBool = AtomicBool::new(false);\nstatic mut PAYLOAD: u64 = 0;\n\nfn publish(v: u64) {\n    unsafe { PAYLOAD = v; }\n    READY.store(true, Ordering::Release);\n}\nfn consume() -> Option<u64> {\n    if READY.load(Ordering::Acquire) { Some(unsafe { PAYLOAD }) } else { None }\n}",
+      "pitfall_or_interview": "高级架构纠偏：在 Rust 中使用 static mut 几乎总是错误甚至即将被彻底弃用预警的！即使单写多读或有原子屏障保护，取 &raw const / &raw mut 或者直接包裹进 UnsafeCell / Sync Wrapper 才是现代 Rust 唯一正规写法。"
+    },
+    {
+      "day": 9,
+      "stage": "第二阶段：原子内存序、无锁并发原语与形式化验证",
+      "title": "手写自适应自旋锁 SpinLock 与基于原子标志位的安全 MutexGuard 封装",
+      "difficulty": 5,
+      "summary": "从零用 AtomicBool + UnsafeCell 实现一个线程安全的自旋锁，掌握 RAII Guard 生命周期与 Send/Sync 严格边界。",
+      "key_points": [
+        "UnsafeCell 必要性：Rust 安全抽象下想要在仅有 &self 不可变引用时修改内部保护的 T，必须包裹在 UnsafeCell<T> 中。",
+        "Send 与 Sync 边界推导：unsafe impl<T: Send> Sync for SpinLock<T> {}——哪怕 T 自己不是 Sync（比如 Cell 或裸数据结构），只要 T: Send 能跨线程独占转移，SpinLock 就能通过互斥保证多线程安全共享！",
+        "测试并置位优化 (Test-and-Test-and-Set)：自旋等待时先用只读 load(Relaxed) 轮询配合 std::hint::spin_loop()（编译为 x86 PAUSE / ARM YIELD 省电防流水线清空），仅在看到解锁瞬间才发起 swap(true, Acquire)，大幅减少 MESI 缓存行总线风暴！",
+        "MutexGuard<'a, T> 生命周期：Guard 绑死自旋锁引用 'a，实现 Deref / DerefMut 与 Drop::drop 里 store(false, Release)。"
+      ],
+      "code_example": "use std::sync::atomic::{AtomicBool, Ordering};\nuse std::cell::UnsafeCell;\n\npub struct SpinLock<T> { locked: AtomicBool, data: UnsafeCell<T> }\nunsafe impl<T: Send> Sync for SpinLock<T> {}\n\nimpl<T> SpinLock<T> {\n    pub fn lock(&self) -> Guard<'_, T> {\n        while self.locked.swap(true, Ordering::Acquire) {\n            while self.locked.load(Ordering::Relaxed) { std::hint::spin_loop(); } // 降噪自旋\n        }\n        Guard { lock: self }\n    }\n}\npub struct Guard<'a, T> { lock: &'a SpinLock<T> }\nimpl<T> Drop for Guard<'_, T> {\n    fn drop(&mut self) { self.lock.locked.store(false, Ordering::Release); }\n}",
+      "pitfall_or_interview": "系统深坑警示：为什么通用操作系统用户态线程绝不能盲目用纯自旋锁代替 OS Mutex？因为如果持有自旋锁的线程恰好时间片用完被内核调度抢占切走，其他核心上的所有等待线程将空烧 100% CPU 干等整整一个调度周期（几毫秒）甚至直接活锁！"
+    },
+    {
+      "day": 10,
+      "stage": "第二阶段：原子内存序、无锁并发原语与形式化验证",
+      "title": "操作系统级同步原语：基于 Futex 系统调用实现极简 Condvar 与 Parking Lot 设计",
+      "difficulty": 5,
+      "summary": "告别空转费电：看懂现代 Rust 标准库 Mutex (自 Rust 1.62 起) 与 parking_lot 如何用 1 字节 + Futex 达到极致内存与休眠效率。",
+      "key_points": [
+        "Futex (Fast Userspace Mutex) 魔法：无锁竞争时全程只在用户态走一条原子 CAS 指令（零系统调用）；仅当真正发生锁争抢时，才通过 futex_wait(addr, expected) 陷入内核精准挂起休眠，解锁时 futex_wake 唤醒等待者。",
+        "三态原子锁：0 (未锁) / 1 (已锁且无等待者) / 2 (已锁且有等待者)——仅需一个 AtomicU32！如果解锁时状态还是 1（99% 无竞争场景），直接置 0 走人，连 futex_wake 系统调用都省掉！",
+        "Parking Lot (WebKit/Rust parking_lot 思想)：甚至连互斥锁里面都不用存等待队列，仅在全局静态哈希桶里按锁的内存地址哈希挂载 Thread Parker，使一把 Mutex 体积缩小到仅 1 字节 (u8)！",
+        "虚假唤醒防御：futex_wait 可能被信号或竞态提前唤醒，外层必须放在 while 循环重新检查条件。"
+      ],
+      "code_example": "// 三态 Mutex 状态流转核心：\n// lock():\n//   if state.compare_exchange(0, 1, Acquire, Relaxed).is_ok() { return; } // 极速无竞争路径\n//   进入慢路径：CAS 把 state 设为 2 (Contended)，只要 state == 2 就调用 futex_wait(&state, 2) 休眠！\n// unlock():\n//   if state.swap(0, Release) == 2 { futex_wake(&state, 1); } // 只有真的有人睡着才唤醒！",
+      "pitfall_or_interview": "Rust 标准库演进趣闻：为什么自 Rust 1.62 开始，Linux 下的 std::sync::Mutex 大小猛然缩小并且不再需要像以前那样用 Box 套一层 pthread_mutex_t？因为标准库正式用纯 Rust + Futex 彻底重写替换了笨重的 POSIX pthread_mutex！"
+    },
+    {
+      "day": 11,
+      "stage": "第二阶段：原子内存序、无锁并发原语与形式化验证",
+      "title": "无锁安全内存回收：crossbeam-epoch 纪元回收 (EBR) Pin Guard 机制拆解",
+      "difficulty": 5,
+      "summary": "利用 Rust 独一无二的生命周期借用系统，把 C++ 里极易用错的 Epoch-Based Reclamation 包装成 100% 内存安全无 UAF 的零开销 API！",
+      "key_points": [
+        "C++ EBR 的危险：在 C++ 里线程忘记调用 unpin() 或把读到的指针保存到退出临界区之后再解引用，编译器毫无察觉直接 UAF。",
+        "Rust 生命周期绝对锁死：let guard = &epoch::pin(); let ptr = shared.load(Acquire, guard); 拿到的引用 &'g T 生命周期被死死绑定在 guard 生命周期 'g 上——编译器绝不允许它逃出 guard 存活作用域！",
+        "Atomic<T> 与 Shared<'g, T> / Owned<T>：crossbeam-epoch 用强类型精确区分“独占拥有的未发布堆节点 (Owned)”、“已被安全释放权移交容器但正被读取保护的指针 (Shared<'g>)”。",
+        "defer_destroy 延迟回收：guard.defer_destroy(removed_ptr) 把待释放节点排入本地垃圾袋，待全局 3 代纪元跨过后自动调用析构函数物理释放！"
+      ],
+      "code_example": "// crossbeam-epoch 将指针生命周期与 Pin Guard 静态绑死：\n// let guard = &crossbeam_epoch::pin();\n// let p: Shared<'_, Node> = head.load(Ordering::Acquire, guard);\n// if let Some(node_ref) = unsafe { p.as_ref() } {\n//     // node_ref 的生命周期绝对受限于 guard，逃逸出代码块立刻编译报错！\n// }",
+      "pitfall_or_interview": "高阶细节：crossbeam-epoch 的 guard.pin() 同样支持同一线程重入计数；但注意如果在长期持有某个 guard 的同时不停在另一个循环做大规模删除，会卡住全局纪元推进导致内存上涨（应适时 flush/repin）。"
+    },
+    {
+      "day": 12,
+      "stage": "第二阶段：原子内存序、无锁并发原语与形式化验证",
+      "title": "无锁 SPSC/MPMC 环形队列与 Chase-Lev 工作窃取双端队列实现原理",
+      "difficulty": 5,
+      "summary": "解析 Tokio / Rayon / Crossbeam 背后的并发引擎数据结构：Cache 行填充环形通道与无锁 Work-Stealing Deque。",
+      "key_points": [
+        "crossbeam_utils::CachePadded<T>：Rust 一行包装自动按不同 CPU 架构对齐填充到 128 字节（涵盖 Apple M 系列 128B 缓存行与 Intel 空间预取相邻行！）。",
+        "Chase-Lev Deque（单端本地 push/pop + 另一端多线程并发 steal）：本地工作者在 bottom 端绝大多数时候只需普通读写或一次极轻的 Fence；唯有剩最后一个元素时才用 CAS 跟并发窃取者争夺！",
+        "动态扩容技巧：当本地 push 发现环形缓冲区满时，Worker 单独申请一块 2 倍大新数组并拷贝活跃片段后用 Release 替换指针，旧数组交由 EBR 回收，窃取者即使正在读老数组也依然安全。",
+        "Rayon 并行原理：工作窃取使树状递归任务（并行快排/归并）按实际核心空闲算力自适应切分负载均衡。"
+      ],
+      "code_example": "use std::mem::MaybeUninit;\nuse std::sync::atomic::{AtomicUsize, Ordering};\n\n// SPSC 环形槽位利用 MaybeUninit + CachePadded 彻底避免假共享：\n// #[repr(align(128))]\n// struct AlignedIdx(AtomicUsize);\n// struct Slot<T> { val: MaybeUninit<T> }",
+      "pitfall_or_interview": "跨平台硬件洞察：为什么 crossbeam_utils::CachePadded 选择 128 字节对齐而不是经典的 64 字节？一是因为 Apple Silicon M1/M2/M3 的 L1/L2 Cache Line 本身就是 128 字节，二是因为 Intel 硬件相邻缓存行预取器 (Spatial Prefetcher) 会一次拉取成对的 128 字节！"
+    },
+    {
+      "day": 13,
+      "stage": "第二阶段：原子内存序、无锁并发原语与形式化验证",
+      "title": "手写高性能异步 Mutex 与多核 Work-Stealing Executor 调度内核",
+      "difficulty": 5,
+      "summary": "融会贯通 Future/Waker、侵入式无锁链表与工作窃取算法，理解顶级异步原语如何在高竞争下不饿死唤醒者。",
+      "key_points": [
+        "异步 Mutex 设计本质：与 OS 同步锁挂起整个物理线程不同，异步 Mutex 拿不到锁时必须构造一个 Waiter 节点挂入无锁/微锁队列并保存 cx.waker()，返回 Poll::Pending 让当前线程马上去跑别的事！",
+        "Cancel 取消安全性难题：若某等待任务在拿到锁之前被 select! 突然 Drop 取消了，其 Waiter 节点 Drop 时若正好赶上持有者释放锁传棒给它，必须把锁权顺延传递给链表下一个等待者，绝不能丢失唤醒信号！",
+        "Intrusive Linked List (侵入式链表)：Waiter 节点直接内嵌在等待者 Future 自身的栈帧结构体中并借助 Pin<&mut Self> 保证地址不变，做到等待队列零堆内存分配 (Zero Allocation)！",
+        "异步调度公平性：解锁传棒通常移交当前 Waker 给 Waiter 并置锁为锁定态（防止新插队者永久饿死排队任务）。"
+      ],
+      "code_example": "// 侵入式等待节点在 Async Future 中配合 Pin 零分配挂起：\n// struct WaitNode { waker: Option<Waker>, next: *mut WaitNode, notified: bool }\n// struct LockFuture<'a, T> { mutex: &'a AsyncMutex<T>, node: WaitNode, _pin: PhantomPinned }",
+      "pitfall_or_interview": "Tokio 源码级难题：Tokio Notify / AsyncMutex 内部利用了 intrusive-linked-list + Pin 做到全程零堆分配；面试时能讲清楚“如果等待 Future 在拿到通知却还没被 poll 的瞬间被 Drop 取消，析构函数必须负责转交 Permit 给队列下一个节点”，绝对惊艳全场！"
+    },
+    {
+      "day": 14,
+      "stage": "第二阶段：原子内存序、无锁并发原语与形式化验证",
+      "title": "使用 Loom 模型检测器穷举并发执行交织路径，彻底消灭隐蔽数据竞争",
+      "difficulty": 5,
+      "summary": "普通压力测试跑 100 万次也很难复现的万分之一弱内存序 BUG，Loom 可以在数秒内穷举所有合法指令交织路径必抓现行！",
+      "key_points": [
+        "为什么多线程压测抓不住并发 Bug？OS 线程调度极具随机性与偏斜性，往往只能覆盖万分之一的执行交织组合，特定弱内存序乱序在开发机 x86 根本不会暴露。",
+        "Loom 原理 (CDSChecker 算法)：替换测试代码中的 std::sync::atomic / Mutex / thread 为 loom::sync::*，Loom 以确定性状态空间探索与局部顺序削减 (DPOR) 穷举每一个原子操作的先后交错以及可能的旧缓存视图！",
+        "条件编译无缝接入：通过 #[cfg(loom)] 与 #[cfg(not(loom))] 切换导入模块，业务代码零侵入即可获得形式化级别并发校验。",
+        "调优边界：受组合爆炸限制，Loom 测试用例通常保持 2~3 个小线程、每个线程几步关键原子操作即可在毫秒级完成穷举。"
+      ],
+      "code_example": "// #[cfg(test)]\n// mod tests {\n//     #[test] fn test_concurrent_bug() {\n//         loom::model(|| {\n//             let x = loom::sync::Arc::new(loom::sync::atomic::AtomicUsize::new(0));\n//             let t1 = loom::thread::spawn(move || { ... });\n//             t1.join().unwrap();\n//         });\n//     }\n// }",
+      "pitfall_or_interview": "高阶实践：Loom 极其擅长抓出“误把 Acquire/Release 写成了 Relaxed”以及“双检查锁/无锁队列在线程调度极端切分下的状态撕裂”；写无锁结构务必搭配 Miri (抓指针 UB) + Loom (抓并发时序 UB) 双剑合璧！"
+    },
+    {
+      "day": 15,
+      "stage": "第三阶段：编译器前端黑盒、FFI 深水区、SIMD 与裸机内核",
+      "title": "属性宏与函数式过程宏复杂语法树重构：手写类型安全 SQL/状态机编译期 DSL",
+      "difficulty": 4,
+      "summary": "掌握高级过程宏 AST 转换技巧：实现自定义函数重写器、解析外部配置文件并在编译期生成零开销静态状态机表。",
+      "key_points": [
+        "Attribute Macro (属性宏)：#[my_attr(args)] fn foo() 同时接收属性参数与完整被修饰条目的 TokenStream，拥有彻底重写整个函数体（如注入计时、重试、异步转换）的超级权限。",
+        "VisitMut 语法树遍历改写：使用 syn::visit_mut::VisitMut 深度遍历函数体内每一条表达式 (ExprAwait / ExprReturn)，自动重写特定节点。",
+        "Span 保留艺术：生成新代码块时务必把原始用户代码 Token 的 Span（如 quote_spanned! { expr.span() => ... }）绑定到展开结果上，否则编译器类型报错全指在宏名一行！",
+        "编译期配置验证：Function-like 宏甚至可在编译期校验正则语法、路由路径冲突或 SQL Schema，把错误阻断在编译阶段。"
+      ],
+      "code_example": "// 使用 quote_spanned! 保留用户源代码行号位置以便报错精准高亮：\n// let check = quote::quote_spanned! { field.span() =>\n//     let _: () = assert_field_valid(&self.#ident);\n// };",
+      "pitfall_or_interview": "过程宏实战陷阱：过程宏运行在编译宿主机的沙盒里，不要在宏里读写非确定性系统时间、随机数或网络状态，否则会彻底破坏增量编译缓存导致莫名不重编或交叉编译失败！"
+    },
+    {
+      "day": 16,
+      "stage": "第三阶段：编译器前端黑盒、FFI 深水区、SIMD 与裸机内核",
+      "title": "C/C++ 双向 FFI 深度实战：cxx 安全桥接、跨边界回调与 Panic 拦截屏障",
+      "difficulty": 4,
+      "summary": "打通 Rust 与工业 C/C++ 大型既有代码库 (Qt/FFmpeg/RocksDB) 无缝安全互调，彻底消除跨语言内存双释放与栈展开 UB。",
+      "key_points": [
+        "跨语言最大死穴：1. 在 Rust 分配、交给 C free()（两边堆管理器不同直接炸堆！）；2. Rust 回调里发生 panic! 试图穿过 extern \"C\" 栈帧向 C/C++ 展开——这是未定义行为（Rust 1.81+ 已明确直接 abort）。",
+        "extern \"C-unwind\" 与 catch_unwind：必须把 extern \"C\" 函数内可能 panic 的安全逻辑全部裹进 std::panic::catch_unwind 并转为错误码返回给 C/C++ 调用方！",
+        "bindgen vs cxx：bindgen 自动把 C 头文件生成原始 unsafe bindings；cxx (dtolnay) 允许声明安全桥梁在编译期静态校验 C++ 与 Rust 双方共享结构体、UniquePtr<T>、CxxVector 与 Slice 零拷贝跨界！",
+        "CStr / CString 空字节防范：Rust 字符串不含 \\0 且中间允许 \\0，传给 C 前必须经 CString::new 检查防截断注入漏洞。"
+      ],
+      "code_example": "#[unsafe(no_mangle)]\npub extern \"C\" fn rust_plugin_process(ptr: *const u8, len: usize) -> i32 {\n    let res = std::panic::catch_unwind(|| {\n        if ptr.is_null() { return -1; }\n        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };\n        slice.len() as i32\n    });\n    res.unwrap_or(-99) // 拦截一切 Panic，安全返回错误码给 C++ 宿主！\n}",
+      "pitfall_or_interview": "FFI 常见隐形 UB：Rust 传切片 slice = from_raw_parts(ptr, 0) 时，哪怕 len 为 0，如果 C 传过来的是 NULL 指针也会立刻触发 UB！构造前永远先判 if ptr.is_null() || len == 0 { return &[]; }！"
+    },
+    {
+      "day": 17,
+      "stage": "第三阶段：编译器前端黑盒、FFI 深水区、SIMD 与裸机内核",
+      "title": "std::arch SIMD 内联向量指令与 std::asm! 内联汇编寄存器约束实战",
+      "difficulty": 5,
+      "summary": "突破高级抽象上限，利用运行期 CPU 特性探测 (#[target_feature]) 与 std::arch::asm! 手写极速向量内核与硬件指令控制。",
+      "key_points": [
+        "动态 SIMD 分发：利用 is_x86_feature_detected!(\"avx2\") 在运行期探测宿主 CPU 指令集，仅在支持时进入标注了 #[target_feature(enable = \"avx2\")] 的 unsafe 函数执行向量加速，兼顾兼容性与极限性能！",
+        "unsafe 调用契约：调用 #[target_feature] 函数为什么必须是 unsafe？因为在不具备对应硬件指令集的旧 CPU 上执行会直接触发 SIGILL 非法指令崩溃！",
+        "便携式 SIMD (std::simd)：Nightly/未来标准提供 f32x8、u8x32 跨 x86/ARM 平台向量类型，无需两套平台分别写汇编。",
+        "core::arch::asm!：语法简洁类似格式化字符串，精准区分 in / out / inout / lateout 寄存器约束及 options(nomem, nostack, preserves_flags)。"
+      ],
+      "code_example": "#[cfg(target_arch = \"x86_64\")]\nunsafe fn sum_avx2_inner(data: &[i32]) -> i32 {\n    // 结合 #[target_feature(enable = \"avx2\")] 与 std::arch::x86_64::_mm256_add_epi32 实现 8 路并行求和\n    data.iter().sum()\n}\nfn fast_sum(data: &[i32]) -> i32 {\n    #[cfg(target_arch = \"x86_64\")]\n    if is_x86_feature_detected!(\"avx2\") { return unsafe { sum_avx2_inner(data) }; }\n    data.iter().sum()\n}",
+      "pitfall_or_interview": "SIMD 内联优化陷阱：如果你把 #[target_feature(enable = \"avx2\")] 的热点函数和普通函数放一起调用却没加上 #[inline] 属性于内部纯向量化循环上，跨 target_feature 边界通常无法被编译器内联！务必把整个循环包在 target_feature 函数里面。"
+    },
+    {
+      "day": 18,
+      "stage": "第三阶段：编译器前端黑盒、FFI 深水区、SIMD 与裸机内核",
+      "title": "#![no_std] 裸机与嵌入式开发：自定义 Panic Handler、中断向量表与零分配内核启动",
+      "difficulty": 4,
+      "summary": "脱离操作系统运行裸机 Rust 代码 (OS 内核/MCU)：区分 core/alloc/std 三层架构与编写零依赖底层驱动。",
+      "key_points": [
+        "Rust 三层标准库分层：core（完全零依赖，含 Option/Result/Iterator/原子类型）、alloc（需要提供 GlobalAlloc 才有 Box/Vec/String）、std（依赖 OS 文件/线程/网络）。",
+        "#![no_std] + #![no_main]：自定义 #[panic_handler] fn panic(_info: &PanicInfo) -> ! 与裸机入口函数 _start。",
+        "MMIO 硬件寄存器安全读写：绝不能用普通指针读硬件外设寄存器（会被编译器合并/优化掉重复读取！），必须用 ptr::read_volatile / ptr::write_volatile 或安全包装库 (volatile / embedded-hal)。",
+        "Linker Script 内存映射：通过 memory.x / linker.ld 精准安排向量表、.text、.rodata、.data 搬运与 .bss 清零。"
+      ],
+      "code_example": "// #![no_std]\n// use core::panic::PanicInfo;\n// #[panic_handler]\n// fn panic(_info: &PanicInfo) -> ! { loop { core::hint::spin_loop(); } }\n\n// 外设寄存器映射安全 Volatile 访问：\nunsafe fn write_mmio_reg(addr: usize, val: u32) {\n    core::ptr::write_volatile(addr as *mut u32, val);\n}",
+      "pitfall_or_interview": "嵌入式开发规范：编写同时兼容标准应用和嵌入式驱动的底层库时，顶部声明 #![cfg_attr(not(feature = \"std\"), no_std)]，无特殊需要仅依赖 core 和 alloc 即可收获最大的适用面！"
+    },
+    {
+      "day": 19,
+      "stage": "第三阶段：编译器前端黑盒、FFI 深水区、SIMD 与裸机内核",
+      "title": "WebAssembly (WASM) 组件模型 (WIT) 与宿主机线性内存零拷贝交互",
+      "difficulty": 4,
+      "summary": "掌控 Rust 作为 WASM 插件沙盒与跨平台引擎的首选语言：理解线性内存边界、Wasmtime 宿主宿主交互与 Component Model。",
+      "key_points": [
+        "WASM 沙盒隔离原理：所有计算全部运行在受边界严格限制的连续线性内存 (Linear Memory) 中，插件绝无法触及宿主机外部内存、文件与网络，除非通过宿主显式注入的导入函数能力 (WASI / Capability-based)。",
+        "传统 ABI 痛点与 WIT 组件模型：早期 WASM 函数只支持传入传出整数与浮点，传递字符串和数组要手动在宿主分配线性内存并拷贝偏移；WASM Component Model + WIT 接口定义语言自动生成强类型零心智跨边界绑定！",
+        "极简体积构建：启用 wasm32-unknown-unknown + opt-level = \"z\" + lto + wasm-opt 压缩插件体积至几十 KB。",
+        "Wasmtime Fuel 与 Epoch 中断：宿主给插件配置算力燃料 (Fuel) 或定期 Epoch 抢占打断，彻底防止恶意死循环插件卡死宿主系统！"
+      ],
+      "code_example": "// WIT (WebAssembly Interface Types) 契约示例概念：\n// interface plugin {\n//     record tick { symbol: string, price: f64 }\n//     on-tick: func(t: tick) -> bool;\n// }\n// 编译期生成安全 Rust Trait，插件无需手写任何指针偏移解包逻辑！",
+      "pitfall_or_interview": "插件引擎安全提醒：如果在宿主机内并发运行大量 WASM 插件实例，注意 Wasmtime Store 与异步调用栈开销，尽量复用已预编译好的 Module / Component 实例 (InstancePre) 将单次实例化耗时压至几微秒！"
+    },
+    {
+      "day": 20,
+      "stage": "第三阶段：编译器前端黑盒、FFI 深水区、SIMD 与裸机内核",
+      "title": "rustc 编译管线深入：HIR/MIR 借用检查、单态化膨胀治理与 LLVM IR 剖析",
+      "difficulty": 4,
+      "summary": "洞悉 rustc 内部工作流水线：Lexer -> AST -> HIR -> MIR (Borrow Check & 优化) -> LLVM IR -> 机器码，学会看懂汇编消除隐式拷贝与越界检查。",
+      "key_points": [
+        "MIR (Mid-level Intermediate Representation) 关键角色：把复杂模式匹配、for 循环、async 状态机脱糖为极简控制流图 (CFG)，非词法作用域借用检查 (NLL) 与 Polonius 全部在 MIR 层执行，并完成早期常量折叠与死分支消除。",
+        "Bounds Check Elimination (BCE 越界检查消除)：使用 iter() 迭代器或先做 assert!(slice.len() >= n) 断言给 LLVM 证明边界不变量，就能彻底消除热循环内部每一轮的 panic_bounds_check 分支跳转！",
+        "cargo-show-asm / Godbolt：用 cargo asm 直接查看特定函数最终生成的 x86/ARM 汇编，核实关键热函数是否成功内联、是否残留了意外的 memcpy 或 Panic 分支。",
+        "Split Cold Paths：把错误处理分支和 format! 格式化包裹进 #[cold] #[inline(never)] 辅助函数，防止污染热函数的寄存器分配与 I-Cache 布局！"
+      ],
+      "code_example": "// 触发 LLVM BCE 消除所有循环内部越界检查分支：\nfn fast_xor(dst: &mut [u8], src: &[u8]) {\n    let len = dst.len().min(src.len());\n    let dst = &mut dst[..len];\n    let src = &src[..len];\n    for i in 0..len { dst[i] ^= src[i]; } // 编译器静态证明绝不越界，直接向量化！\n}",
+      "pitfall_or_interview": "性能调优黑魔法：为什么写 let a = arr[i]; let b = arr[i+1]; 编译器可能还是会插越界检查，而写 arr.windows(2) 或提前切片 let sub = &arr[..n]; sub[0] + sub[n-1] 就能彻底消除？因为给编译器建立强边界推导条件比零散的索引更易识别！"
+    },
+    {
+      "day": 21,
+      "stage": "第三阶段：编译器前端黑盒、FFI 深水区、SIMD 与裸机内核",
+      "title": "零拷贝反序列化框架 rkyv 底层原理：相对指针 (RelPtr) 与 mmap 直接内存映射",
+      "difficulty": 4,
+      "summary": "超越 Serde 的零拷贝极限：利用相对偏移指针 (Relative Pointer) 将磁盘文件或共享内存瞬间变身内存数据结构，0 纳秒反序列化！",
+      "key_points": [
+        "传统序列化开销：即便像 Serde 零拷贝字符串，读取 1GB 的图谱或嵌套结构体仍需遍历整个文件构造树形 Vec/HashMap 节点。",
+        "相对指针 (RelPtr) 原理：不存绝对 64 位内存地址，而是存储目标数据相对于“当前字段自身所在偏移”的 32 位有符号偏移量 (isize offset)——这意味着整块二进制流无论被 mmap 映射或拷贝到哪段虚拟地址，内部指针全都不需要重定位修正！",
+        "rkyv 零开销读取：直接把 mmap 过来的 &[u8] 字节经轻量校验 check_archived_root::<MyBigData>(bytes) 后原地强转为 &ArchivedMyBigData 立即像普通结构体一样点取任意深层字段！",
+        "安全防线 (bytecheck)：外部不可信二进制字节必须先通过 bytecheck 校验每个 RelPtr 偏移是否越界以及是否有对齐/循环引用/无效枚举 Tag，防止构造出恶意畸形偏移引发崩溃。"
+      ],
+      "code_example": "// rkyv 零反序列化极简概念模型：\n// let mmap_bytes: &[u8] = &mmap_file;\n// let archived: &ArchivedConfig = rkyv::access::<ArchivedConfig, rkyv::rancor::Error>(mmap_bytes)?;\n// println!(\"瞬间访问第 100 万条索引项: {:?}\", archived.items[999_999]); // 零拷贝、零解析、零堆分配！",
+      "pitfall_or_interview": "高阶应用权衡：使用 check_archived_root 完整校验整棵大树本身需要 O(N) 遍历时间；如果是本地受信任的持久化索引/IPC 共享内存，在确认版本与哈希签名可靠后可使用 access_unchecked 实现真正 O(1) 微秒级秒开！"
+    },
+    {
+      "day": 22,
+      "stage": "第四阶段：io_uring 异步内核、Thread-per-Core 与存储引擎",
+      "title": "Linux io_uring 与 Rust 所有权冲突破解：Completion-based 缓冲所有权移交模型",
+      "difficulty": 5,
+      "summary": "剖析为什么传统 Tokio AsyncRead(&mut [u8]) 与 io_uring 天生水土不服，以及 tokio-uring/monoio 如何用“拥有型缓冲移交”完美破局！",
+      "key_points": [
+        "根本矛盾：Readiness 模式 (epoll) 是“等就绪了我再去读”，如果在读之前 Future 被 Drop 取消了，&mut buf 就安全回收了；而 Completion 模式 (io_uring) 是“先把缓冲区地址直接塞给内核让内核异步往里写”，如果 Future 中途被 select! Drop 释放了栈上 buf，内核后续异步写完将直接覆盖已被释放的栈/堆内存触发严重内核态-用户态 UAF！",
+        "唯一安全解：Ownership Transfer (所有权转移)——调用方必须把 buf 的完整堆所有权 (Vec<u8> / BytesMut) 移交进异步提交函数 `file.read_at(buf, pos).await -> (Result<usize>, Vec<u8>)`，即使 Future 中途被 Drop，底层 Driver 仍把持着这片堆内存的 Box/Vec 直到收到 CQE 内核完成事件后才正式释放！",
+        "取消语义差异：Drop 一个 io_uring Future 只能提交异步 cancel SQE，在 CQE 到来前缓冲绝不销毁。",
+        "Registered Buffers 缓冲池：预注册固定大池子按槽位索引异步读写，消除每次系统调用的内核页钉住 (Pinning) 开销。"
+      ],
+      "code_example": "// Tokio-uring / Monoio 标志性“所有权移交 -> 完成后归还”签名范式：\n// let buf = vec![0u8; 4096];\n// let (res, buf) = file.read_at(buf, 0).await; // 移动 buf 给内核，完成后连同结果一起归还！\n// let n = res?;",
+      "pitfall_or_interview": "资深面试巅峰问答：被问到“为什么 Tokio 的 AsyncRead/AsyncWrite Trait 没法直接零拷贝无缝跑在 io_uring 上？”，清晰说出“Readiness 借用生命周期 &mut [u8] 与 Completion 异步取消时的所有权安全冲突”，直接证明顶尖系统底层功底！"
+    },
+    {
+      "day": 23,
+      "stage": "第四阶段：io_uring 异步内核、Thread-per-Core 与存储引擎",
+      "title": "Thread-per-Core 无共享高并发架构 (Monoio/Glommio)：CPU 绑核与跨核消息路由",
+      "difficulty": 5,
+      "summary": "告别多线程工作窃取调度与 Send/Sync 锁争用：体验字节 Monoio / Datadog Glommio 等极致 Share-Nothing 单核事件循环性能。",
+      "key_points": [
+        "Work-Stealing 隐形成本：跨核窃取导致 Task 在不同核心间跳来跳去、破坏 L1/L2 Cache 局部性，且强迫业务对象全部裹上 Arc<Mutex<T>> 并满足 Send + Sync。",
+        "Thread-per-Core (Share-Nothing) 哲学：每个物理核绑定独立运行一个全单线程异步运行时 (LocalSet)，各自通过 SO_REUSEPORT 独立监听 Accept 并将连接生命周期 100% 锁死在本核内！",
+        "解放类型系统：因为任务永不跨核迁移，连接状态全都可以直接用极轻量无原子开销的 Rc<RefCell<T>> 甚至本地裸结构，彻底摆脱 Arc/Mutex 锁争抢！",
+        "跨核通信收敛：当偶尔需要跨核聚合或读写属于另一核分片的数据时，显式通过带缓存行隔离的无锁 SPSC 队列发送轻量消息而非共享状态锁。"
+      ],
+      "code_example": "// Thread-per-Core 架构下直接安全享用零原子开销的 Rc<RefCell<ConnState>>：\n// monoio::start::<monoio::FusionDriver, _>(async {\n//     let local_cache = std::rc::Rc::new(std::cell::RefCell::new(HashMap::new()));\n//     // 同一核心上所有并发连接通过 local_cache 高速共享，零锁、零原子引用计数！\n// });",
+      "pitfall_or_interview": "架构选型边界：Thread-per-Core 在网络 IO 密集与分片存储 (如 ScyllaDB/Redpanda) 下性能远超多线程调度，但如果业务请求本身极不均衡（偶发超重 CPU 计算任务卡住某一核），缺少窃取能力会导致单核阻塞尾延迟飙升！"
+    },
+    {
+      "day": 24,
+      "stage": "第四阶段：io_uring 异步内核、Thread-per-Core 与存储引擎",
+      "title": "磁盘 B+Tree 页面引擎并发控制：Latch Crabbing 锁耦合与页缓存置换 (Clock/LRU-K)",
+      "difficulty": 5,
+      "summary": "构建关系型与嵌入式存储核心索引结构：解决 4KB 固定数据页映射、Buffer Pool Pin 计数与多并发安全分裂合并。",
+      "key_points": [
+        "Page Frame 与 Pin Guard：Buffer Pool 用固定容量页帧数组存放从磁盘加载的 4KB 页，每个 Frame 带 pin_count 与 RwLock；使用完自动在 PageGuard::drop() 里递减 pin_count，防止热页正在用时被淘汰覆写！",
+        "Latch Crabbing 并发安全遍历：写路径从 Root 向下持写锁推进，只有当子节点拥有多余插入空间（或删除后不触发借位合并）时，才释放父节点列表上的所有锁。",
+        "避免根页争抢瓶颈：用“乐观读写路径 (Optimistic Latch)”——99% 不修改结构节点的更新路径全程加轻量读锁到底，只在最底层叶子页拿写锁；若万一遇到叶子满需要分裂，释放重来走悲观写路径。",
+        "LRU-K 缓冲替换策略：避免全表扫描 (Sequential Scan) 一次性把所有热索引页全冲出内存！仅当某页被连续访问 K 次（通常 K=2）才晋升热队列。"
+      ],
+      "code_example": "// B+Tree 悲观写锁耦合核心逻辑：\n// let mut stack: Vec<WritePageGuard> = vec![root_write_guard];\n// while !curr.is_leaf() {\n//     let child = fetch_write_page(curr.lookup_child(key));\n//     if child.is_safe_for_insert() { stack.clear(); } // 子节点绝对安全，一次性全部释放祖先锁！\n//     stack.push(child);\n// }",
+      "pitfall_or_interview": "数据库内核防死锁铁律：多页面加锁必须永远坚持严格“自上而下 (Top-Down) + 同层从左到右 (Left-to-Right)”唯一顺序！绝不允许在持有子节点锁的情况下回过头去申请父节点或左兄弟页锁。"
+    },
+    {
+      "day": 25,
+      "stage": "第四阶段：io_uring 异步内核、Thread-per-Core 与存储引擎",
+      "title": "LSM-Tree 分布式存储核心：跳表 MemTable、SSTable 布隆过滤器与 Leveled Compaction",
+      "difficulty": 5,
+      "summary": "解析现代写密集型存储引擎 (RocksDB/PebblesDB) 的写放大、读放大与空间放大 (RUM Conjecture) 工程权衡。",
+      "key_points": [
+        "写入链路全景：写入先追记 WAL 防掉电 -> 插入活跃可写有序 MemTable (无锁跳表) -> 写满切为只读 Immutable MemTable -> 后台刷盘为 L0 层 SSTable。",
+        "SSTable 紧凑结构：[连续压缩 Data Blocks | Filter Block (分块 Bloom Filter) | Index Block (各块最大 Key 与偏移) | Footer 定长尾部指针]，支持二进制二分定位极速跳转。",
+        "Leveled Compaction vs Size-Tiered Compaction：Leveled 控制空间放大在 1.1x 左右且除 L0 外各层键值范围严格互不重叠（读极快），代价是更高写放大；Size-Tiered 极其抗高频写入但空间临时放大达 2x。",
+        "MVCC 与多版本快照：键值内部拼接递增 SequenceNumber (降序排列)，读取时只返回 seq <= read_snapshot_seq 的最新版本，无锁天然支持一致性快照读与迭代！"
+      ],
+      "code_example": "// LSM-Tree 内部键值编码：Key 按 user_key 升序，同 Key 按 seq_num 降序排列：\n// (\"alice\", seq=105) -> Put(\"v2\")   // 查找 >= (\"alice\", MAX) 瞬间命中最新！\n// (\"alice\", seq=100) -> Put(\"v1\")",
+      "pitfall_or_interview": "核心系统陷阱：为什么 LSM-Tree 在大量删除 Key 后做范围查询 (Seek/Range Scan) 速度依然突然变慢？因为未合并前的底层依然堆积着大量 Tombstone 墓碑记录，扫描迭代器必须一路跳过成千上万个已删除的键！"
+    },
+    {
+      "day": 26,
+      "stage": "第四阶段：io_uring 异步内核、Thread-per-Core 与存储引擎",
+      "title": "分布式共识核心：Raft 状态机、任期 Term 约束、日志匹配与网络分区容错测试",
+      "difficulty": 5,
+      "summary": "把高深分布式算法转化为严谨确定性 Rust 状态机：彻底理清 Leader 选举、幽灵日志截断、任期屏障与确定性模拟测试。",
+      "key_points": [
+        "角色严格状态机：Follower / Candidate / Leader 仅由单线程或明确消息输入驱动，任意时刻只要发现 RPC 消息的 Term > currentTerm，无条件立刻降级为 Follower 并同步更新任期！",
+        "选举安全性两条金律：1. 候选人日志必须“至少和多数派一样新”（先比 lastLogTerm 较大者胜，同 Term 比 lastLogIndex 较大者胜）；2. Leader 绝不直接按多数派提交前任期的遗留旧日志，只能通过提交自己当前任期的新日志顺带间接提交前面所有日志 (Figure 8 陷阱！)！",
+        "IO 与逻辑彻底剥离 (Sans-IO / Ready Pattern)：Raft 核心模块本身不碰网络 Socket 也不写磁盘，仅仅接收 Message / Tick 输入并吐出待发消息列表与待落盘日志列表，使核心协议 100% 可做确定性模拟测试 (Deterministic Simulation)！",
+        "PreVote 预投票机制：防止网络隔离孤岛节点不断自增 Term，恢复连通时把原本健康的集群主节点硬生生逼下台重选！"
+      ],
+      "code_example": "// Sans-IO Raft 核心状态机驱动模式：\n// pub struct Ready {\n//     pub messages: Vec<Message>,   // 交由外层异步网络发送\n//     pub entries: Vec<Entry>,      // 交由外层 WAL fsync 持久化\n//     pub committed_entries: Vec<Entry>, // 交由业务 KV 状态机 apply！\n// }",
+      "pitfall_or_interview": "Raft 终极面试杀手题（Paper Figure 8）：为什么新选出的 Leader 不能直接将之前任期留下来、但已经复制到多数节点的日志标记为 Committed？因为若不先等自己任期内产生的新日志成功复制到多数派，未来可能被一个拥有更高前任期日志的新 Leader 覆盖掉这条“已提交”日志！"
+    },
+    {
+      "day": 27,
+      "stage": "第五阶段：两大高级工业级系统项目实战",
+      "title": "【实战项目一·上】Thread-per-Core 高性能内存网络框架：Arena 分配器与 io_uring 缓冲池",
+      "difficulty": 5,
+      "summary": "工业级实战 1 (前半篇)：设计纯单核事件驱动网络运行时框架，融合零碎片对象池与支持异构异步完成 I/O 的安全缓冲句柄。",
+      "key_points": [
+        "核绑定运行时装配：启动 N 个物理核心线程（core_affinity 绑定），每个线程独享一个本地 Slab 连接表、局部定时轮与 IO 驱动环，彻底消灭 Arc/RwLock。",
+        "Safe Buffer Lease (缓冲租借句柄)：预先分配一批固定 4KB 缓冲槽位存放在共享生命周期盒里，投递异步读前取出 Owned 索引句柄，哪怕任务中途取消，句柄依然受驱动器内部队列托管直到内核完成归还槽位。",
+        "Vectored Writev 合并批写：把同一连接待响应的多条小回复帧合并到一个 writev 向量数组一次系统调用刷出，减少内核切换。",
+        "背压限水线：监控单连接输出缓冲队列字节上限，超出高水位自动暂停接收该连接可读事件或主动断连保护系统。"
+      ],
+      "code_example": "// 核心事件单核循环抽象骨架：\n// loop {\n//     process_cross_core_inbox(&mut spsc_rx);\n//     drive_local_timers(&mut timing_wheel);\n//     let completions = io_driver.submit_and_wait(timeout)?;\n//     for cqe in completions { wake_task_by_token(cqe.user_data, cqe.result); }\n//     run_ready_local_tasks(&mut local_queue);\n// }",
+      "pitfall_or_interview": "极致框架设计细节：在 Thread-per-Core 框架中如果跨核 SPSC 队列为空、当前核准备进入 epoll_wait / io_uring_enter 沉睡之前，必须先置标志位并再检查一遍收件箱再睡，且跨核发送方入队发现目标核正在沉睡时通过 eventfd 唤醒，防止跨核消息迷失！"
+    },
+    {
+      "day": 28,
+      "stage": "第五阶段：两大高级工业级系统项目实战",
+      "title": "【实战项目一·下】零拷贝 RESP/RPC 协议管线与跨核无锁 SPSC 消息总线整合",
+      "difficulty": 5,
+      "summary": "工业级实战 1 (后半篇)：将分片内存 KV 存储直接嵌进 Thread-per-Core 运行时，打通全链路 SPSC 跨核路由与 Pipeline 流水线压测。",
+      "key_points": [
+        "Key 哈希路由分片：收到请求后根据 key_hash % num_cores 算出归属核心。若是本核本地数据（本地命中），直接操作本地 HashMap 零跨核耗时；若是远端核数据，封装轻量请求投递到目标核 SPSC 无锁通道并挂起当前 Local Future 等待回包！",
+        "All-to-All SPSC 网格：N 个核心两两之间建 SPSC 无锁环形队列（例如 8 核只需 56 个极轻队列），没有任何多生产者争抢锁！",
+        "Pipeline 批处理响应：解析端一次读取整块缓冲解析出 N 个命令，批量发往对应分片并行执行，按请求序合并打包回包。",
+        "百万级 QPS 验证：对比传统 Tokio 全局共享 HashMap+Mutex 方案，观察多核扩展曲线近乎线性的惊人提升！"
+      ],
+      "code_example": "// 跨核分片直通决策：\n// let owner_core = (hash64(&key) as usize) % num_cores;\n// if owner_core == current_core_id {\n//     local_store.borrow_mut().execute(cmd) // 零跨核通信、零锁直达内存！\n// } else {\n//     cross_core_bus.send_and_await(owner_core, cmd).await // 走专属无锁 SPSC 队列\n// }",
+      "pitfall_or_interview": "高并发死锁警报：如果在 All-to-All SPSC 路由中，Core 0 给 Core 1 写满了队列阻塞等待、同时 Core 1 也正好在给 Core 0 写满队列阻塞等待，就会引发跨核循环死锁！解法：跨核发送一律用异步非阻塞腾挪队列或限制在途请求总量背压。"
+    },
+    {
+      "day": 29,
+      "stage": "第五阶段：两大高级工业级系统项目实战",
+      "title": "【实战项目二·上】分布式 Raft 共识 KV 引擎：Leader 选举、AppendEntries 复制与 WAL 持久化",
+      "difficulty": 5,
+      "summary": "工业级实战 2 (前半篇)：用 Rust 构建多节点容错分布式一致性键值存储核心，落地 Sans-IO Raft 核心、WAL 持久化与乱序重试机制。",
+      "key_points": [
+        "硬状态 (HardState) 必须先持久化再回包：votedFor、currentTerm 与未截断新 Log Entries 必须经 WAL fdatasync 落盘稳固后，才能把 RequestVoteResp / AppendEntriesResp 发出！否则节点重启后违背“同一任期最多投一票”铁律导致双主脑裂！",
+        "Log Matching 与快速回退优化：发生日志冲突时，Follower 在响应中直接带上冲突任期号与该任期第一条索引 (conflictTerm / conflictIndex)，让 Leader 一次跳越整个错误任期而不是傻傻逐条减一慢速回退！",
+        "Pipeline 流式日志追加：Leader 不用等上一条 AppendEntries 回包才发下一条，乐观连续递增 nextIndex 发送大幅压低跨机房 RTT 延迟。",
+        "gRPC / Tonic 节点通信层：封装节点心跳、日志分批发送与重连退避策略。"
+      ],
+      "code_example": "// Raft 持久化落盘严密顺序（铁律不可颠倒）：\n// 1. raft_node.step(msg);   // 状态机演进，产生待落盘 entries/hard_state 和待发 messages\n// 2. wal.persist_and_sync(&ready.entries, &ready.hard_state).await?; // 必须先落盘！\n// 3. transport.send_batch(&ready.messages).await;                    // 后发网络包！\n// 4. kv_state_machine.apply(&ready.committed_entries).await;         // 推进状态机",
+      "pitfall_or_interview": "分布式系统毁灭级 BUG：如果在网络发送消息之后、WAL 落盘之前进程崩溃重启，节点忘了自己投过票又把同一任期选票投给了另一个候选人，整个集群将瞬间出现两个合法 Leader 导致不可逆数据撕裂！"
+    },
+    {
+      "day": 30,
+      "stage": "第五阶段：两大高级工业级系统项目实战",
+      "title": "【实战项目二·下】Raft 快照安装 (InstallSnapshot)、成员变更与 ReadIndex 线性一致读落地",
+      "difficulty": 5,
+      "summary": "工业级实战 2 (后半篇)：攻克生产级分布式系统最后三座大山：日志无限膨胀截断、零停机集群扩缩容与无写日志的高性能线性一致读！",
+      "key_points": [
+        "日志压缩与 InstallSnapshot：状态机到达一定日志量后创建一致性快照并截断前缀日志；当某个滞后太多的节点需要追赶的日志已被 Leader 截断删除时，Leader 直接流式分块发送 Snapshot 同步覆盖其状态机！",
+        "ReadIndex 线性一致读（免落盘磁盘 IO）：读请求绝不能只看自己是 Leader 就直接读本地状态（可能已被网络分区孤立成旧主读到过期脏数据！）。Leader 记录当前 commitIndex 为 readIndex，发一轮轻量心跳确认自己仍是多数派认可的真正主节点，等本地 applyIndex >= readIndex 即可直接无盘读返回！",
+        "Leader Lease (租约读) 优化：在时钟漂移有界前提下跳过跨机房心跳 RTT 直接服务本地线性读。",
+        "成员变更安全：采用单节点变更 (Single-server Membership Change) 一次仅增删一个节点（新旧多数派交集必定非空），配合 Learner 追赶状态防止新加空节点拖垮集群或意外分裂！"
+      ],
+      "code_example": "// ReadIndex 线性一致读核心四步：\n// 1. 确保当前 Leader 在本任期至少已提交过一条日志 (noop)\n// 2. 记录 read_idx = commit_index\n// 3. 广播心跳向多数派确认自己仍持有合法领导权\n// 4. 等待本地状态机 apply_index >= read_idx 后读取返回！",
+      "pitfall_or_interview": "结业大师终极题：为什么刚选出的新 Leader 必须立刻追加一条空操作日志 (No-op) 提交？一是为了间接提交前任期遗留的多数派日志（解除 Figure 8 限制），二是为了更新自己的 commitIndex 到最新，保证 ReadIndex 读取能看见一切历史已提交写入！至此，你已贯通 Rust 从零到内核与分布式系统的完整高峰！"
+    }
+  ]
+}

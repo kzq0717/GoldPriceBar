@@ -54,6 +54,14 @@ public:
     void advanceCurriculum(const QString &id);
     void setCurriculumDay(const QString &id, int day);
 
+    QVariantList getCurriculumCourses(const QString &language = QString()) const;
+    QVariantMap getCurriculumCourseMeta(const QString &courseOrAgentId) const;
+    QString resolveCurriculumCourseId(const QString &courseOrAgentId) const;
+    bool setCurriculumTaskCourse(const QString &agentId, const QString &courseId, bool resetToDayOne = true);
+    bool saveCurriculumCourse(const QVariantMap &courseData);
+    bool saveCurriculumTopic(const QString &courseId, const QVariantMap &topicData);
+    bool reloadCurriculumFromDatabase();
+
     QVariantList getCurriculumTopicsForTask(const AgentTask &task) const;
     QVariantList getCurriculumTopicsForAgent(const QString &agentId) const;
 
@@ -98,6 +106,7 @@ public:
 signals:
     void agentTriggered(const QVariantMap &notification);
     void tasksUpdated();
+    void curriculumsUpdated();
     void discoveredProjectsUpdated();
     void executionLogsUpdated();
     void publishRecordsUpdated();
@@ -110,9 +119,12 @@ private:
     ~AgentService() override;
 
     bool ensureDatabase();
+    void seedCurriculumsToDatabase();
     void seedDefaultAgents();
+    void migrateLegacyCurriculums();
     void migrateLegacySmartTasks();
     void loadCurriculum();
+    QString resolveCourseIdForTask(const AgentTask &task) const;
     void executeTask(AgentTask &task, bool forced);
     void executeCommandTask(const AgentTask &task);
     void executeGeneralAiTask(const AgentTask &task, bool forced);
@@ -133,6 +145,8 @@ private:
     QTimer *m_tickTimer = nullptr;
     QNetworkAccessManager *m_nam = nullptr;
     QSet<QString> m_runningAgents;
+    QList<QVariantMap> m_courseMetaList;
+    QMap<QString, QVariantMap> m_courseMetas;
     QMap<QString, QVariantList> m_curriculums;
     QVariantList m_curriculumTopics;
     mutable QRecursiveMutex m_mutex;

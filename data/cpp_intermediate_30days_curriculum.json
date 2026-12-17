@@ -1,0 +1,488 @@
+{
+  "course_id": "cpp_intermediate",
+  "language": "cpp",
+  "level": "intermediate",
+  "level_label": "中级",
+  "course_name": "C++ 中级 · 现代工程架构与并发网络 30 天实战",
+  "total_days": 30,
+  "description": "面向已有 C++ 语法与基础内存认知的开发者：深入现代对象设计、PMR 多态内存分配器、泛型元编程与 C++20 Concepts/Ranges/Coroutines、工业级线程池、Reactor 高并发网络编程及两大工程实战项目。",
+  "stages": [
+    {
+      "stage": 1,
+      "name": "现代对象设计、内存分配器与零拷贝视图",
+      "days": "Day 1 - Day 7"
+    },
+    {
+      "stage": 2,
+      "name": "泛型元编程进阶与 C++20/23 核心特性",
+      "days": "Day 8 - Day 14"
+    },
+    {
+      "stage": 3,
+      "name": "现代并发架构、异步 Future 与 C++20 协程",
+      "days": "Day 15 - Day 21"
+    },
+    {
+      "stage": 4,
+      "name": "网络 I/O 模型、系统编程与现代工程构建",
+      "days": "Day 22 - Day 26"
+    },
+    {
+      "stage": 5,
+      "name": "两大中级工程实战项目落地",
+      "days": "Day 27 - Day 30"
+    }
+  ],
+  "topics": [
+    {
+      "day": 1,
+      "stage": "第一阶段：现代对象设计、内存分配器与零拷贝视图",
+      "title": "Rule of Five 与 Rule of Zero：现代资源管理完整契约",
+      "difficulty": 3,
+      "summary": "理解 C++11 引入移动语义后析构、拷贝、移动五个特殊成员函数的自动生成规则，学会用 Rule of Zero 消除样板代码。",
+      "key_points": [
+        "Rule of Five：若类自定义或 =delete 了析构、拷贝构造、拷贝赋值、移动构造、移动赋值之一，往往需要显式声明全部五个特殊成员函数，防止隐式抑制移动操作。",
+        "隐式抑制陷阱：只要用户显式声明了析构函数，编译器就不会再自动生成移动构造与移动赋值（而是静默退化为拷贝）！",
+        "Rule of Zero：业务类应尽量组合 std::unique_ptr、std::vector、std::string 等 RAII 成员，不手写任何析构/拷贝/移动函数，自动同时拥有最优拷贝与移动能力。",
+        "= default 与 = delete 的精确控制：显式声明析构的多态基类需同步写上拷贝/移动 = default 或明确禁用拷贝仅保留移动。"
+      ],
+      "code_example": "class SessionBuffer {\n    std::unique_ptr<char[]> buf_;\n    size_t size_ = 0;\npublic:\n    explicit SessionBuffer(size_t n) : buf_(std::make_unique<char[]>(n)), size_(n) {}\n    // Rule of Zero: 无需手写析构、移动构造、移动赋值，编译器自动生成完美移动语义且禁用浅拷贝！\n    size_t size() const noexcept { return size_; }\n};\n\nclass PolymorphicBase {\npublic:\n    virtual ~PolymorphicBase() = default;\n    PolymorphicBase(const PolymorphicBase&) = delete;\n    PolymorphicBase& operator=(const PolymorphicBase&) = delete;\n    PolymorphicBase(PolymorphicBase&&) = default;\n    PolymorphicBase& operator=(PolymorphicBase&&) = default;\n};",
+      "pitfall_or_interview": "高频面试题：为什么给类加上空的 ~MyClass() {} 会导致 std::vector<MyClass> 性能大幅下降？因为自定义析构函数会阻止编译器自动生成移动构造函数，vector 扩容时只能逐个深拷贝！"
+    },
+    {
+      "day": 2,
+      "stage": "第一阶段：现代对象设计、内存分配器与零拷贝视图",
+      "title": "std::move_if_noexcept 与异常安全强保证容器扩容原理",
+      "difficulty": 3,
+      "summary": "深入 std::vector::push_back 在重新分配内存时如何在性能与强异常安全保证之间做编译期权衡。",
+      "key_points": [
+        "强异常安全保证 (Strong Exception Safety)：如果扩容搬迁第 k 个元素时抛出异常，原旧数组必须保持完好无损。",
+        "为什么拷贝安全而移动危险：如果元素已被 move 到新缓冲区且后续元素抛异常，旧元素已被破坏无法回滚；而拷贝不会改变旧元素。",
+        "std::move_if_noexcept(x)：若类型 T 的移动构造标记了 noexcept（或该类型不可拷贝），则返回右值引用触发移动；否则返回 const 左值引用强制回退到拷贝构造。",
+        "工程准则：自定义类型的移动构造函数与移动赋值运算符，只要不涉及动态分配都应坚决标记 noexcept。"
+      ],
+      "code_example": "#include <utility>\n#include <type_traits>\n\nstruct FastItem {\n    int* ptr = nullptr;\n    FastItem() = default;\n    FastItem(const FastItem& o) { ptr = o.ptr ? new int(*o.ptr) : nullptr; }\n    // 必须标 noexcept，否则 std::vector 扩容会放弃移动而调用上面昂贵的拷贝！\n    FastItem(FastItem&& o) noexcept : ptr(std::exchange(o.ptr, nullptr)) {}\n    ~FastItem() { delete ptr; }\n};\nstatic_assert(std::is_nothrow_move_constructible_v<FastItem>);",
+      "pitfall_or_interview": "实用技巧：善用 std::exchange(o.ptr, nullptr) 一行完成指针窃取与源指针置空，既简洁又不容易漏写置空步骤。"
+    },
+    {
+      "day": 3,
+      "stage": "第一阶段：现代对象设计、内存分配器与零拷贝视图",
+      "title": "Pimpl 惯用法 (编译防火墙) 与 ABI 稳定边界设计",
+      "difficulty": 3,
+      "summary": "掌握大型 C++ SDK 必备的 Pointer to Implementation 模式：隐藏私有成员、加速增量编译与稳定二进制接口 (ABI)。",
+      "key_points": [
+        "核心价值：头文件只暴露公有接口和一个不完整前置声明 struct Impl; 及 std::unique_ptr<Impl> pimpl_，所有第三方依赖头文件完全隔离在 .cpp 中。",
+        "编译防火墙：修改类的私有成员变量或私有依赖时，调用方代码无需重新编译，大幅缩减大型工程构建耗时。",
+        "incomplete type 析构陷阱：std::unique_ptr<Impl> 的默认删除器需要看到完整类型 Impl，因此必须在 .h 中仅声明析构函数 ~Widget(); 并在 .cpp 中定义 ~Widget() = default;。",
+        "性能权衡：Pimpl 会增加一次堆分配与间接指针访问，适合中大型服务对象/SDK 边界，不适合高频小值类型。"
+      ],
+      "code_example": "// widget.hpp (头文件极简，无第三方重依赖)\n#include <memory>\nclass Widget {\npublic:\n    Widget();\n    ~Widget(); // 仅声明，绝不能在头文件内联 = default！\n    Widget(Widget&&) noexcept;\n    Widget& operator=(Widget&&) noexcept;\n    void doWork();\nprivate:\n    struct Impl; // 前置声明\n    std::unique_ptr<Impl> pimpl_;\n};\n\n// widget.cpp (Impl 完整定义在源文件)\nstruct Widget::Impl { int heavyState = 42; };\nWidget::Widget() : pimpl_(std::make_unique<Impl>()) {}\nWidget::~Widget() = default;\nWidget::Widget(Widget&&) noexcept = default;\nWidget& Widget::operator=(Widget&&) noexcept = default;",
+      "pitfall_or_interview": "经典编译报错排查：使用 unique_ptr<Impl> 做 Pimpl 时报 invalid application of 'sizeof' to incomplete type，99% 是因为忘了把 ~Widget() 的实现放到 .cpp 文件中！"
+    },
+    {
+      "day": 4,
+      "stage": "第一阶段：现代对象设计、内存分配器与零拷贝视图",
+      "title": "CRTP (奇异递归模板模式) 静态多态与 Mixin 混入架构",
+      "difficulty": 3,
+      "summary": "掌握 Curiously Recurring Template Pattern：在编译期实现零虚表开销的多态、能力混入与接口约束。",
+      "key_points": [
+        "CRTP 形态：派生类将自身作为模板实参传给基类：class Derived : public Base<Derived>。",
+        "静态多态原理：基类内部通过 static_cast<Derived*>(this)->impl() 直接在编译期锁定调用目标，允许编译器完全内联优化，无 vptr 内存占用和间接跳转开销。",
+        "Mixin 能力混入：利用 CRTP 自动为派生类注入通用能力（如比较运算符自动补全、对象实例计数、链式流式接口 Fluent API）。",
+        "C++23 演进：deducing this (显式对象参数 this Self&& self) 让 CRTP 写法变得更加直观优雅。"
+      ],
+      "code_example": "template <typename Derived>\nclass LoggerBase {\npublic:\n    void info(std::string_view msg) {\n        // 编译期静态分发到派生类 writeImpl，零虚函数开销\n        static_cast<Derived*>(this)->writeImpl(\"[INFO] \", msg);\n    }\n};\n\nclass ConsoleLogger : public LoggerBase<ConsoleLogger> {\npublic:\n    void writeImpl(std::string_view level, std::string_view msg) {\n        std::cout << level << msg << '\\n';\n    }\n};",
+      "pitfall_or_interview": "对比面试题：CRTP 静态多态 vs 虚函数动态多态？CRTP 零运行时开销、支持内联，但无法把不同派生类放进同一个 std::vector<Base*> 异构容器中，且会增加模板代码体积。"
+    },
+    {
+      "day": 5,
+      "stage": "第一阶段：现代对象设计、内存分配器与零拷贝视图",
+      "title": "std::span (C++20) 与连续内存零拷贝视图接口设计",
+      "difficulty": 3,
+      "summary": "使用 std::span 统一接收 C 数组、std::array、std::vector 的连续内存切片，告别指针+长度的易错传参模式。",
+      "key_points": [
+        "本质与大小：std::span<T> 是轻量级非拥有视图，通常仅包含 (T* ptr, size_t size) 两个机器字（16 字节），传参应直接按值传递。",
+        "统一接口契约：函数形参声明为 std::span<const std::byte> 或 std::span<int>，调用方可无缝传入原生数组、std::vector、std::array 甚至子切片 subspan()。",
+        "静态范围 vs 动态范围：std::span<int, 4> 在编译期固定长度（仅占 8 字节指针），std::span<int> 为动态范围。",
+        "安全与越界：相比裸指针 T* + len，span 保留了精确边界，可配合 subspan(offset, count)、first(n)、last(n) 安全切片。"
+      ],
+      "code_example": "#include <span>\n#include <vector>\n#include <array>\n\n// 一套函数接口同时通吃 vector、array 和 C 数组，且零内存拷贝！\nuint32_t checksum(std::span<const uint8_t> bytes) {\n    uint32_t sum = 0;\n    for (uint8_t b : bytes) sum += b;\n    return sum;\n}\n\nvoid demo() {\n    std::vector<uint8_t> v = {1, 2, 3, 4};\n    std::array<uint8_t, 4> a = {5, 6, 7, 8};\n    checksum(v);\n    checksum(std::span{a}.subspan(1, 2)); // 零拷贝切片\n}",
+      "pitfall_or_interview": "避坑要点：与 string_view 相同，std::span 不拥有底层内存所有权，绝不能返回指向局部临时容器的 span，且在容器发生扩容重分配后 span 会立即悬空失效！"
+    },
+    {
+      "day": 6,
+      "stage": "第一阶段：现代对象设计、内存分配器与零拷贝视图",
+      "title": "std::pmr 多态内存资源与栈上单调缓冲 (Monotonic Buffer) 优化",
+      "difficulty": 3,
+      "summary": "利用 C++17 <memory_resource> 将热点路径的容器分配从系统堆 (malloc) 迁移到栈缓冲区或内存池，消除分配延迟毛刺。",
+      "key_points": [
+        "传统 STL 痛点：标准分配器作为模板参数导致 std::vector<int, PoolAlloc> 与 std::vector<int> 属于完全不同类型，接口难以统一。",
+        "PMR 解耦设计：std::pmr::vector<T> 统一使用类型擦除的 std::pmr::memory_resource* 指针，同一类型可随时注入不同分配策略。",
+        "monotonic_buffer_resource：极致高速的线性指针碰撞分配器 (Bump Allocator)，O(1) 分配，析构时整体回收，可先挂载栈数组再回退上游堆资源。",
+        "pool_resource：unsynchronized_pool_resource 与 synchronized_pool_resource 提供多尺寸空闲链表池，大幅减少碎片。"
+      ],
+      "code_example": "#include <memory_resource>\n#include <array>\n#include <vector>\n\nvoid processFastRequest() {\n    std::array<std::byte, 4096> stackBuf{}; // 4KB 栈上内存\n    std::pmr::monotonic_buffer_resource pool(stackBuf.data(), stackBuf.size());\n\n    // 只要不超过 4KB，全程零 malloc/free 系统调用！\n    std::pmr::vector<std::pmr::string> tokens(&pool);\n    tokens.emplace_back(\"ORDER_BUY\");\n    tokens.emplace_back(\"XAUUSD\");\n}",
+      "pitfall_or_interview": "高频避坑：如果把 std::pmr::string 存入 std::pmr::vector(&pool)，务必了解 uses-allocator construction 会自动把 pool 传给内部元素，避免元素偷偷使用全局默认堆分配。"
+    },
+    {
+      "day": 7,
+      "stage": "第一阶段：现代对象设计、内存分配器与零拷贝视图",
+      "title": "自定义 STL Allocator 剖析与 std::allocator_traits 规范",
+      "difficulty": 3,
+      "summary": "掌握 C++11/17/20 现代自定义分配器最小接口标准，理解容器传播特性 (POCCA/POCMA/POCS)。",
+      "key_points": [
+        "极简接口规范：现代自定义 Allocator 只需定义 value_type、allocate(size_t n) 与 deallocate(T* p, size_t n)，以及 == / != 比较运算符即可，其余由 std::allocator_traits 自动补全。",
+        "传播特征 (Propagation Traits)：propagate_on_container_copy_assignment / move_assignment / swap 决定了容器拷贝或移动时是否同时搬迁分配器。",
+        "rebind 机制：std::list / std::map 内部申请的不是 T 而是链表/红黑树节点 Node<T>，容器通过 allocator_traits::rebind_alloc<Node> 完成节点分配器转换。",
+        "无状态 vs 有状态分配器：无状态分配器任意实例都可互换释放；有状态分配器需严格保证“谁分配谁释放”。"
+      ],
+      "code_example": "template <typename T>\nstruct TrackingAlloc {\n    using value_type = T;\n    TrackingAlloc() = default;\n    template <typename U> TrackingAlloc(const TrackingAlloc<U>&) noexcept {}\n\n    T* allocate(std::size_t n) {\n        return static_cast<T*>(::operator new(n * sizeof(T)));\n    }\n    void deallocate(T* p, std::size_t) noexcept {\n        ::operator delete(p);\n    }\n    bool operator==(const TrackingAlloc&) const noexcept { return true; }\n};",
+      "pitfall_or_interview": "面试考点：为什么在 C++ 中 std::list<T, MyAlloc> 即使 MyAlloc 是针对 T 写的也能分配链表节点？因为 std::allocator_traits<MyAlloc>::rebind_alloc<ListNode> 会利用模板转换重新绑定分配类型！"
+    },
+    {
+      "day": 8,
+      "stage": "第二阶段：泛型元编程进阶与 C++20/23 核心特性",
+      "title": "可变参数模板 (Variadic Templates) 与 C++17 折叠表达式 (Fold Expressions)",
+      "difficulty": 3,
+      "summary": "告别繁琐的递归模板特化展开，掌握参数包 (Parameter Pack) 完美转发与一元/二元折叠表达式。",
+      "key_points": [
+        "参数包展开：sizeof...(Args) 编译期获取包长度；args... 在表达式右侧逐项展开（如 func(std::forward<Args>(args)...)）。",
+        "四种折叠形式：一元右折 (pack op ...)、一元左折 (... op pack)、二元右折 (pack op ... op init)、二元左折 (init op ... op pack)。",
+        "逗号运算符妙用：(func(args), ...); 利用逗号折叠按顺序对参数包每个元素执行一次语句。",
+        "空参数包边界：&& 对空包求值为 true，|| 对空包求值为 false，逗号表达式对空包求值为 void()，其余运算符空包直接报错，需用二元折叠提供 init 初值。"
+      ],
+      "code_example": "#include <iostream>\n\ntemplate <typename... Args>\nauto sumAll(Args... args) {\n    return (args + ... + 0); // 二元右折：空包时安全返回 0\n}\n\ntemplate <typename... Args>\nvoid printLine(Args&&... args) {\n    ((std::cout << std::forward<Args>(args) << ' '), ...); // 逗号折叠逐个打印\n    std::cout << '\\n';\n}",
+      "pitfall_or_interview": "经典面试题：左折叠 ((a - b) - c) 与右折叠 (a - (b - c)) 在非结合律运算（如减法、流输出 <<）上结果完全不同！打印日志流必须使用二元左折 (std::cout << ... << args)。"
+    },
+    {
+      "day": 9,
+      "stage": "第二阶段：泛型元编程进阶与 C++20/23 核心特性",
+      "title": "if constexpr 编译期分支裁剪与标签分发 (Tag Dispatching)",
+      "difficulty": 3,
+      "summary": "掌握 C++17 编译期条件分支 if constexpr 的语义规则，彻底取代复杂难读的 SFINAE 函数重载。",
+      "key_points": [
+        "未选中分支丢弃：在模板函数内，if constexpr 布尔条件在编译期求值，不满足条件的分支代码会被编译器“丢弃实例化”，不会因调用了当前类型不存在的成员函数而报错。",
+        "对比运行时 if：普通 if 即使条件恒为 false，所有分支仍必须通过全部语义与类型检查；if constexpr 只实例化被选中的分支。",
+        "消除递归终止重载：展开可变参数包或序列化结构体时，可在单个函数模板内用 if constexpr (sizeof...(Rest) > 0) 完成优雅收尾。",
+        "依赖型 static_assert 陷阱：在 discarded 分支中直接写 static_assert(false) 过去会直接报错，C++23 起已允许，C++17/20 需依赖模板参数如 always_false<T>。"
+      ],
+      "code_example": "template <typename T>\nstd::string toLogString(const T& val) {\n    if constexpr (std::is_arithmetic_v<T>) {\n        return std::to_string(val);\n    } else if constexpr (std::is_convertible_v<T, std::string_view>) {\n        return std::string(val);\n    } else {\n        return val.debugString(); // 若 T 为 int，此分支根本不会被实例化！\n    }\n}",
+      "pitfall_or_interview": "避坑：if constexpr 只能用于编译期常量表达式！切记它并不是预处理器 #ifdef，未选中的分支依然必须满足最基本的语法词法正确性。"
+    },
+    {
+      "day": 10,
+      "stage": "第二阶段：泛型元编程进阶与 C++20/23 核心特性",
+      "title": "std::type_traits 深度定制、void_t 探测惯用法 (Detection Idiom)",
+      "difficulty": 4,
+      "summary": "掌握如何利用 std::void_t 在 C++17 下探测任意类型是否具备特定成员函数、嵌套类型或运算符。",
+      "key_points": [
+        "std::void_t 的本质：template <typename...> using void_t = void;，只要传入的类型表达式均合法，即映射为 void；若替换出错则触发 SFINAE 回退主模板。",
+        "自定义类型特征：结合 std::false_type 与 std::true_type 编写如 has_serialize_v<T>、is_iterable_v<T> 等编译期能力检测器。",
+        "traits 组合工具：std::conjunction（逻辑与，短路求值）、std::disjunction（逻辑或）、std::negation（逻辑非）。",
+        "工程实战价值：在序列化库、日志库中，自动识别对象是否提供 serialize() 或 size() 接口并切换高效路径。"
+      ],
+      "code_example": "#include <type_traits>\n\ntemplate <typename T, typename = void>\nstruct has_size_method : std::false_type {};\n\ntemplate <typename T>\nstruct has_size_method<T, std::void_t<decltype(std::declval<const T&>().size())>>\n    : std::true_type {};\n\ntemplate <typename T>\ninline constexpr bool has_size_method_v = has_size_method<T>::value;\n\nstatic_assert(has_size_method_v<std::string>);\nstatic_assert(!has_size_method_v<int>);",
+      "pitfall_or_interview": "关键知识点：std::declval<T>() 只能在未求值上下文（decltype、sizeof、noexcept 内）使用，用于在不构造真实对象的情况下获取类型 T 的表达式返回类型！"
+    },
+    {
+      "day": 11,
+      "stage": "第二阶段：泛型元编程进阶与 C++20/23 核心特性",
+      "title": "C++20 Concepts 进阶：约束组合、subsumption 偏序规则与自定义概念",
+      "difficulty": 4,
+      "summary": "深入 C++20 概念约束的重载消歧原理 (Subsumption)，编写如 Rust Trait Bound 般清晰精准的泛型接口。",
+      "key_points": [
+        "requires 表达式四大子句：简单要求 (Simple)、类型要求 (Type)、复合要求 (Compound: { a + b } noexcept -> std::same_as<int>)、嵌套要求 (Nested)。",
+        "原子约束与 Subsumption (包含规则)：若 Concept B 是 Concept A && C，则编译器认为 B 比 A 更特化，重载决议时自动优先匹配更精细的 B，彻底消除二义性。",
+        "标准库 <concepts>：善用 std::integral、std::floating_point、std::invocable、std::derived_from、std::regular 等标准化契约。",
+        "简写函数模板：void sortItems(std::ranges::random_access_range auto& r) 让泛型函数读起来像普通接口一样自然。"
+      ],
+      "code_example": "#include <concepts>\n#include <string>\n\ntemplate <typename T>\nconcept Serializable = requires(const T& obj) {\n    { obj.serialize() } -> std::convertible_to<std::string>;\n};\n\ntemplate <typename T>\nconcept FastSerializable = Serializable<T> && requires(const T& obj) {\n    { obj.estimatedSize() } noexcept -> std::same_as<std::size_t>;\n};\n\n// Subsumption 偏序：满足 FastSerializable 的类型自动命中第二个更优重载！\nvoid send(Serializable auto const& x) { /* 常规发送 */ }\nvoid send(FastSerializable auto const& x) { /* 预分配精确大小缓冲区发送 */ }",
+      "pitfall_or_interview": "高阶陷阱：只有基于 concept 名定义的约束才参与 subsumption 偏序比较；直接把一长串匿名 requires(...) 重复写两次会被编译器视为互不相关的原子约束而报重载歧义！"
+    },
+    {
+      "day": 12,
+      "stage": "第二阶段：泛型元编程进阶与 C++20/23 核心特性",
+      "title": "C++20 Ranges 深度实战：视图适配器组合、投影 (Projection) 与自定义 Range",
+      "difficulty": 3,
+      "summary": "掌握 std::ranges 算法、Projection 投影简化排序与查找、View 惰性视图以及 C++23 ranges::to 物化技巧。",
+      "key_points": [
+        "算法安全性升级：std::ranges::sort(vec) 直接传容器范围，免去繁琐且易传错的 begin()/end() 对；同时杜绝临时右值容器返回悬垂迭代器 (std::ranges::dangling)。",
+        "Projection (投影参数)：std::ranges::sort(users, {}, &User::age) 无需手写比较 Lambda，直接按成员指针或转换函数投影排序！",
+        "View 视图惰性语义：views::filter、views::transform、views::take、views::chunk (C++23) 均不拥有数据且 O(1) 构造，只在迭代遍历时按需计算。",
+        "哨兵 (Sentinel) 机制：begin() 与 end() 允许返回不同类型，完美支持以 \\0 结尾的 C 字符串或流边界。"
+      ],
+      "code_example": "#include <ranges>\n#include <algorithm>\n#include <vector>\n\nstruct Order { int id; double price; bool active; };\n\nvoid analyzeOrders(std::vector<Order>& orders) {\n    // 使用 Projection 按价格降序排列，一行搞定！\n    std::ranges::sort(orders, std::greater{}, &Order::price);\n\n    // 惰性管道：筛选活跃订单 -> 提取价格 -> 取前 3 个\n    auto top3 = orders\n        | std::views::filter(&Order::active)\n        | std::views::transform(&Order::price)\n        | std::views::take(3);\n}",
+      "pitfall_or_interview": "大坑预警：views::filter 会缓存 begin() 迭代器以保证均摊 O(1)，这导致部分视图的 begin() 不是 const 的，切勿把 views::filter 管道传给要求 const Range& 的通用函数！"
+    },
+    {
+      "day": 13,
+      "stage": "第二阶段：泛型元编程进阶与 C++20/23 核心特性",
+      "title": "C++20 三路比较运算符 (<=>) 与类型安全强类型封装 (Strong Types)",
+      "difficulty": 3,
+      "summary": "用一句 operator<=> = default 自动生成全部六种比较运算符，并学习强类型包装消除参数传错隐患。",
+      "key_points": [
+        "宇宙飞船运算符 (<=>)：在类中声明 auto operator<=>(const MyType&) const = default;，编译器自动推导并合成 ==、!=、<、<=、>、>= 全部六个运算符！",
+        "三种比较序类别：strong_ordering（全序如整数）、weak_ordering（等价未必完全相同如忽略大小写字符串）、partial_ordering（允许不可比值如 float 的 NaN）。",
+        "高效自定义：若自定义 operator<=>，需注意编译器不会自动从自定义 <=> 合成 ==，需额外单独声明 bool operator==(const T&) const = default;。",
+        "强类型设计 (Strong Types)：用 struct Price { double v; auto operator<=>(const Price&) const = default; }; 替代裸 double，从编译期阻止价格与克重参数传反。"
+      ],
+      "code_example": "#include <compare>\n#include <string>\n\nstruct Version {\n    int major, minor, patch;\n    // 一行自动生成 ==, !=, <, <=, >, >= 且按成员字典序比较！\n    auto operator<=>(const Version&) const = default;\n};\n\nbool isNewer(Version a, Version b) {\n    return a > b;\n}",
+      "pitfall_or_interview": "面试细节：为什么自定义了 operator<=> 还需要手动写 operator==？因为很多类型实现 == 比计算全序 <=> 快得多（例如 std::string 长度不等时 == 直接返回 false，无需逐字符对比大小）。"
+    },
+    {
+      "day": 14,
+      "stage": "第二阶段：泛型元编程进阶与 C++20/23 核心特性",
+      "title": "std::format 类型安全格式化与 C++23 std::expected 无异常错误处理",
+      "difficulty": 3,
+      "summary": "告别 printf 崩溃与 iostream 状态污染，掌握现代 C++ 类型安全格式化以及显式错误返回代数类型。",
+      "key_points": [
+        "std::format (C++20)：编译期校验格式串与实参类型匹配（类似 Python/Rust format!），性能远超 std::stringstream，且不破坏流状态 flags。",
+        "自定义 formatter<T>：特化 std::formatter<MyType> 即可让自定义业务结构体原生支持 std::format(\"{}\", obj) 与 std::print (C++23)。",
+        "std::expected<T, E> (C++23)：借鉴 Rust Result<T, E> 思想，在同一返回值中显式承载成功值 T 或错误码/对象 E，零异常栈展开开销。",
+        "链式单子操作 (Monadic Ops)：and_then()、transform()、or_else() 让多步出错逻辑线性流水化，告别深层嵌套 if (!ok)。"
+      ],
+      "code_example": "#include <format>\n#include <string>\n// #include <expected> (C++23)\n\nstruct TradeTick {\n    std::string symbol;\n    double price;\n};\n\nstd::string formatTick(const TradeTick& t) {\n    // 编译期检查格式化占位符，对齐精度清晰可控\n    return std::format(\"[{:<8}] price={:.2f}\", t.symbol, t.price);\n}",
+      "pitfall_or_interview": "对比思考：什么时候用异常 (Exception) 什么时候用 std::expected？高频热路径、预期内的业务失败（解析失败、网络超时、找不到键）以及跨 FFI/嵌入式禁用异常场景首选 std::expected。"
+    },
+    {
+      "day": 15,
+      "stage": "第三阶段：现代并发架构、异步 Future 与 C++20 协程",
+      "title": "异步任务基石：std::future、std::promise 与 std::packaged_task 流水线",
+      "difficulty": 3,
+      "summary": "剖析 C++ 标准库一次性异步通信通道模型：在任务提交线程与执行线程间安全传递结果或异常。",
+      "key_points": [
+        "单生产者-单消费者通道：std::promise 写入端设置值 set_value() 或异常 set_exception()，std::future 读取端阻塞 get() 获取（只能取一次）。",
+        "std::shared_future：允许通过 future.share() 转换为可拷贝的共享句柄，供多个等待线程同时获取同一异步结果。",
+        "std::packaged_task<R(Args...)>：将任意可调用对象与内部 promise 打包，极其适合投入自定义线程池排队执行。",
+        "std::async 的两大坑：默认启动策略可能推迟到 get() 时同步执行 (launch::deferred)；由 std::async 返回的临时 future 在析构时会强制阻塞等待任务完成！"
+      ],
+      "code_example": "#include <future>\n#include <thread>\n\nint computeHeavy() { return 42; }\n\nint runPipeline() {\n    std::packaged_task<int()> task(computeHeavy);\n    std::future<int> fut = task.get_future();\n    std::jthread worker(std::move(task));\n    return fut.get(); // 若任务抛异常，此处会自动重新抛出该异常\n}",
+      "pitfall_or_interview": "经典踩坑：写 std::async(std::launch::async, work); 却不保存返回的 future，会导致该临时 future 在分号处立即析构并阻塞主线程，把并发变成串行！"
+    },
+    {
+      "day": 16,
+      "stage": "第三阶段：现代并发架构、异步 Future 与 C++20 协程",
+      "title": "共享读写锁 std::shared_mutex、std::call_once 与线程局部存储 thread_local",
+      "difficulty": 3,
+      "summary": "针对读多写少缓存场景优化锁竞争，掌握线程安全单例初始化与完全无锁的线程局部对象隔离。",
+      "key_points": [
+        "std::shared_mutex (C++17)：支持多个线程同时持有 std::shared_lock (共享读锁)，而写操作使用 std::unique_lock (排他写锁)。",
+        "读写锁适用边界：只有在读临界区耗时较长且读远多于写时才胜过 std::mutex；短临界区下 shared_mutex 自身原子计数器维护开销反而比 mutex 慢！",
+        "std::call_once + std::once_flag：保证全局资源只初始化一次（相比手写双重检查锁 DCLP 更安全），注意局部静态变量 (Magic Statics) 在 C++11 起同样线程安全。",
+        "thread_local：每个线程独立拥有一份变量实例（类似内存池 ThreadCache、随机数引擎、日志缓冲），彻底消除跨核共享同步开销。"
+      ],
+      "code_example": "#include <shared_mutex>\n#include <unordered_map>\n\nclass ConfigCache {\n    mutable std::shared_mutex rwMtx_;\n    std::unordered_map<std::string, std::string> map_;\npublic:\n    std::string get(const std::string& k) const {\n        std::shared_lock lock(rwMtx_); // 多线程可并发读\n        auto it = map_.find(k);\n        return it != map_.end() ? it->second : \"\";\n    }\n    void set(const std::string& k, std::string v) {\n        std::unique_lock lock(rwMtx_); // 写入时独占\n        map_[k] = std::move(v);\n    }\n};",
+      "pitfall_or_interview": "面试陷阱：持有了 shared_lock 读锁后，可以在同一线程内直接升级成 unique_lock 写锁吗？绝对不行！这会导致立即死锁，必须先释放读锁再重新申请写锁。"
+    },
+    {
+      "day": 17,
+      "stage": "第三阶段：现代并发架构、异步 Future 与 C++20 协程",
+      "title": "C++20 std::jthread、std::stop_token 协作式取消与信号量/屏障",
+      "difficulty": 3,
+      "summary": "掌握 C++20 现代线程安全退出标准协议与轻量级多核同步原语 (counting_semaphore, latch, barrier)。",
+      "key_points": [
+        "std::jthread：析构时自动 request_stop() 并 join()，彻底终结 std::thread 忘记 join 导致 std::terminate 的历史遗留灾难。",
+        "协作式取消 (stop_source / stop_token)：主线程发出停止信号，工作线程轮询 st.stop_requested() 或注册 std::stop_callback 优雅唤醒清理。",
+        "std::counting_semaphore<N> / binary_semaphore：比 mutex+condvar 更轻量的信号量限流器，且允许非持有线程释放信号。",
+        "std::latch (一次性栅栏) vs std::barrier (可复用阶段栅栏)：用于多阶段并行计算同步、并发压测统一起跑线。"
+      ],
+      "code_example": "#include <thread>\n#include <chrono>\n\nvoid workerLoop() {\n    std::jthread t([](std::stop_token st) {\n        while (!st.stop_requested()) {\n            // 执行定时轮询工作\n            std::this_thread::sleep_for(std::chrono::milliseconds(50));\n        }\n    });\n    // t 离开作用域自动触发 request_stop() 并安全 join 等待结束！\n}",
+      "pitfall_or_interview": "工程设计点：std::condition_variable_any 支持直接接收 std::stop_token 的 wait(lock, st, pred) 重载，当外部调用 request_stop() 时会自动打断阻塞等待！"
+    },
+    {
+      "day": 18,
+      "stage": "第三阶段：现代并发架构、异步 Future 与 C++20 协程",
+      "title": "工业级动态线程池设计与工作队列负载均衡 (ThreadPool Pattern)",
+      "difficulty": 4,
+      "summary": "从零实现支持任意函数签名、返回 std::future 结果以及优雅停机排空的通用 C++17/20 线程池。",
+      "key_points": [
+        "核心组件：固定/弹性工作线程组 (std::vector<std::jthread>)、受互斥锁保护的任务队列 (std::queue<std::move_only_function<void()>>)、条件变量唤醒信号。",
+        "泛型 submit 接口：结合模板完美转发、std::invoke_result_t 推导返回类型、std::packaged_task 包装异步任务并返回 std::future<R>。",
+        "优雅关闭协议：设置 stop 标志 -> notify_all() 唤醒所有休眠线程 -> 消费完队列剩余待办任务后安全退出。",
+        "队列优化方向：从单把全局锁队列演进到每线程独立队列 + Work-Stealing（任务窃取），大幅缓解高并发入队锁争用。"
+      ],
+      "code_example": "template <typename F, typename... Args>\nauto submit(F&& f, Args&&... args) -> std::future<std::invoke_result_t<F, Args...>> {\n    using R = std::invoke_result_t<F, Args...>;\n    auto task = std::make_shared<std::packaged_task<R()>>(\n        std::bind_front(std::forward<F>(f), std::forward<Args>(args)...)\n    );\n    std::future<R> res = task->get_future();\n    {\n        std::scoped_lock lk(mtx_);\n        tasks_.emplace([task]() { (*task)(); });\n    }\n    cv_.notify_one();\n    return res;\n}",
+      "pitfall_or_interview": "高并发痛点：若在线程池内部提交的子任务又阻塞等待同一线程池的另一个子任务完成，当线程数占满时会引发经典“线程池饥饿死锁”！"
+    },
+    {
+      "day": 19,
+      "stage": "第三阶段：现代并发架构、异步 Future 与 C++20 协程",
+      "title": "C++20 无栈协程 (Coroutines) 入门：co_await/co_yield/co_return 与协程帧",
+      "difficulty": 4,
+      "summary": "揭开 C++20 协程神秘面纱：理解编译器如何将包含 co_await 的函数改写成状态机与堆上协程帧。",
+      "key_points": [
+        "无栈协程本质 (Stackless)：不像 Go goroutine 那样各自独占 2KB+ 独立调用栈，C++20 协程仅把跨越挂起点的局部变量与状态机索引打包进紧凑的“协程帧 (Coroutine Frame)”，切换开销低至纳秒级。",
+        "三大关键字：co_await（挂起等待异步结果）、co_yield（挂起并产出序列值）、co_return（完成并返回最终值）。",
+        "promise_type 契约：返回类型 T 必须嵌套定义或通过 coroutine_traits 特化 promise_type，控制协程创建、initial_suspend、final_suspend、异常处理与返回值。",
+        "std::coroutine_handle<Promise>：非拥有型轻量句柄（类似裸指针），调用 .resume() 恢复执行，调用 .destroy() 释放协程帧。"
+      ],
+      "code_example": "// 编译器大致将协程函数改写为如下伪代码逻辑：\n// 1. operator new 分配 Coroutine Frame（存储形参、局部变量、promise_type）\n// 2. co_await promise.initial_suspend();\n// 3. try { <用户协程体> } catch(...) { promise.unhandled_exception(); }\n// 4. co_await promise.final_suspend();\n\n// 重要口诀：若 final_suspend 返回 suspend_always，调用方必须负责在外部显式 handle.destroy()！",
+      "pitfall_or_interview": "头号大坑：协程传递引用或 string_view 参数时，如果协程挂起后调用方临时对象已销毁，恢复执行就会访问悬垂引用！协程参数推荐尽量按值传递或确保持久生命周期。"
+    },
+    {
+      "day": 20,
+      "stage": "第三阶段：现代并发架构、异步 Future 与 C++20 协程",
+      "title": "手写 C++20 协程 Generator<T> 与 Awaiter 协议状态机剖析",
+      "difficulty": 4,
+      "summary": "亲手实现一个完整的惰性序列生成器 Generator<T>，并掌握 await_ready / await_suspend / await_resume 三部曲。",
+      "key_points": [
+        "Awaiter 三大核心方法：await_ready() 决定是否无需挂起直接同步完成；await_suspend(handle) 执行异步挂起注册回调；await_resume() 在恢复后提取最终结果。",
+        "Awaitable 转化链：表达式 expr 先经 promise.await_transform(expr)，再尝试成员/全局 operator co_await() 得到最终 Awaiter 对象。",
+        "Generator 模式：initial_suspend 返回 suspend_always 实现惰性启动，每次迭代调用 handle.resume() 推进到下一个 co_yield。",
+        "RAII 生命周期托管：Generator 析构函数中务必判断 if (handle_) handle_.destroy() 防止协程帧内存泄漏。"
+      ],
+      "code_example": "template <typename T>\nstruct Generator {\n    struct promise_type {\n        T current_value;\n        auto get_return_object() { return Generator{std::coroutine_handle<promise_type>::from_promise(*this)}; }\n        std::suspend_always initial_suspend() noexcept { return {}; }\n        std::suspend_always final_suspend() noexcept { return {}; }\n        std::suspend_always yield_value(T value) noexcept { current_value = std::move(value); return {}; }\n        void return_void() noexcept {}\n        void unhandled_exception() { std::terminate(); }\n    };\n    std::coroutine_handle<promise_type> h;\n    ~Generator() { if (h) h.destroy(); }\n    bool next() { h.resume(); return !h.done(); }\n    T value() const { return h.promise().current_value; }\n};",
+      "pitfall_or_interview": "高频细节：在 await_suspend(h) 中一旦把句柄 h 投递给其他工作线程，当前线程就不能再访问任何协程局部成员，因为另一线程可能瞬间就 resume 并 destroy 了该协程帧！"
+    },
+    {
+      "day": 21,
+      "stage": "第三阶段：现代并发架构、异步 Future 与 C++20 协程",
+      "title": "并发工程排错：死锁检测策略、锁粒度拆解与 ThreadSanitizer 实战",
+      "difficulty": 3,
+      "summary": "系统掌握高并发程序线上稳定性保障手段：锁拆分、层级锁排序、以及利用 TSan/ASan 自动捕获隐患。",
+      "key_points": [
+        "缩小临界区铁律：在持有锁之前完成日志拼接、内存分配、网络序列号计算，拿锁仅做指针交换或容器插入，将锁外耗时降到极致。",
+        "分段锁 / 分片锁 (Sharded Mutex)：把全局大哈希表拆分为 64 个独立桶分片 (bucket[hash % 64])，并发冲突率瞬间降至 1/64。",
+        "严格加锁序 / Lock Hierarchy：规定所有线程必须按固定编号顺序申请多把锁（或使用 std::scoped_lock），从根本上破坏循环等待条件。",
+        "Sanitizer 工具链：编译时开启 -fsanitize=thread (TSan) 能精准报告数据竞争的具体线程调用栈与锁序反转。"
+      ],
+      "code_example": "// 锁外构造 + 极短临界区交换：\nvoid updateSnapshot(std::vector<int> raw) {\n    auto newSnap = std::make_shared<const std::vector<int>>(std::move(raw)); // 耗时操作在锁外\n    {\n        std::scoped_lock lk(snapMtx_);\n        activeSnap_ = std::move(newSnap); // 锁内仅一次指针原子赋值！\n    }\n}",
+      "pitfall_or_interview": "经典反模式：千万不要在持有互斥锁的过程中调用外部传入的回调函数 (Callback) 或发出同步信号！回调内部极可能再次获取同一把锁或另一把锁引发随机死锁。"
+    },
+    {
+      "day": 22,
+      "stage": "第四阶段：网络 I/O 模型、系统编程与现代工程构建",
+      "title": "I/O 多路复用精要：select/poll 局限、epoll LT/ET 与 Windows IOCP 模型",
+      "difficulty": 3,
+      "summary": "对比主流操作系统网络事件驱动内核机理，理解百万级并发 C10K/C10M 背后的核心技术演进。",
+      "key_points": [
+        "select / poll 瓶颈：每次调用需将全部 fd 集合从用户态拷贝到内核态并 O(N) 线性轮询，且 select 默认限制 1024 句柄。",
+        "epoll (Linux)：内核通过红黑树维护注册 fd，就绪回调挂载到双向就绪链表，epoll_wait 时间复杂度降至 O(活跃连接数)。",
+        "水平触发 (LT) vs 边缘触发 (ET)：LT 只要缓冲区有数据就会持续通知；ET 仅在状态跃迁瞬间通知一次，因此 ET 必须配合非阻塞 Socket 循环读写直到返回 EAGAIN/EWOULDBLOCK。",
+        "Reactor vs Proactor (Windows IOCP)：Reactor 通知“数据已就绪，请自己去读”；IOCP/Proactor 由内核异步搬运完数据后再通知“读写已完成”。"
+      ],
+      "code_example": "// ET (Edge Triggered) 模式下标准非阻塞循环读取范式：\nwhile (true) {\n    ssize_t n = ::recv(fd, buf, sizeof(buf), 0);\n    if (n > 0) {\n        ringBuffer.append(buf, n);\n    } else if (n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {\n        break; // 内核读缓冲区已彻底掏空，安全退出本轮读取\n    } else if (n == 0) {\n        handlePeerClose(fd); break;\n    }\n}",
+      "pitfall_or_interview": "面试必答：如果 epoll ET 模式下有 10KB 数据到达，但业务只读了 4KB 就退出循环，后续会发生什么？如果对端不再发新包，剩下 6KB 将永远卡在内核缓冲区不会再触发事件！"
+    },
+    {
+      "day": 23,
+      "stage": "第四阶段：网络 I/O 模型、系统编程与现代工程构建",
+      "title": "Reactor 事件驱动核心架构：EventLoop、Channel 与 EpollPoller 拆解",
+      "difficulty": 4,
+      "summary": "解析工业级网络库 (如 muduo / Boost.Asio / Qt EventLoop) 的经典“One Loop Per Thread”事件驱动模型。",
+      "key_points": [
+        "One Loop Per Thread：每个 I/O 线程独享一个 EventLoop，Socket 连接生命周期绑定在固定线程中处理，所有业务回调无需额外加锁。",
+        "Channel 职责：封装单个文件描述符 fd 及其关注的事件 (EPOLLIN/EPOLLOUT) 与就绪回调函数。",
+        "跨线程唤醒机制 (eventfd)：其他线程通过 loop->runInLoop(cb) 投递任务后，向 eventfd 写入 8 字节唤醒正在 epoll_wait 阻塞的线程。",
+        "写缓冲区水位控制：当 ::send() 未能一次性写完数据（触发 EAGAIN），剩余字节暂存应用层 OutputBuffer 并关注可写事件 EPOLLOUT，写空后立即取消关注避免 CPU 100% 空转。"
+      ],
+      "code_example": "class EventLoop {\npublic:\n    void runInLoop(std::function<void()> cb) {\n        if (isInLoopThread()) { cb(); }\n        else { queueInLoop(std::move(cb)); } // 投递队列并通过 eventfd 唤醒\n    }\n    void loop() {\n        while (!quit_) {\n            auto activeChannels = poller_->poll(1000);\n            for (Channel* ch : activeChannels) ch->handleEvent();\n            doPendingFunctors();\n        }\n    }\n};",
+      "pitfall_or_interview": "核心面试题：为什么开启写事件关注 (EPOLLOUT) 在数据发完后必须立刻关闭？因为只要 TCP 发送缓冲区未满，Socket 就一直处于可写状态，LT 模式下会导致 epoll_wait 永不休眠空跑 CPU 100%！"
+    },
+    {
+      "day": 24,
+      "stage": "第四阶段：网络 I/O 模型、系统编程与现代工程构建",
+      "title": "环形缓冲区 (RingBuffer) 零拷贝网络读写与粘包/拆包状态机",
+      "difficulty": 3,
+      "summary": "构建高性能字节流缓冲区，彻底处理 TCP 流式传输下的半包、粘包与高效离散 I/O (readv/writev)。",
+      "key_points": [
+        "TCP 无消息边界：TCP 是字节流协议，连续发送两帧数据包在接收端可能一次收到一半（拆包）或合并到达（粘包）。",
+        "RingBuffer / LinearBuffer 双指针设计：维护 readerIndex 与 writerIndex，预留 prepend 头部空间（如 8 字节方便零拷贝插入长度头），数据前移合并避免频繁 realloc。",
+        "readv 离散读黑科技：在堆缓冲剩余空间不足时，在栈上额外开一块 64KB 临时数组通过 ::readv(fd, iov, 2) 一次性读入大量数据后再扩容合并，减少系统调用。",
+        "常用协议分帧：定长报文、特殊分隔符 (\\r\\n)、或 Length-Prefix 长度前缀头（如 4 字节大端长度 + Payload）。"
+      ],
+      "code_example": "bool tryDecodeFrame(RingBuffer& buf, std::string& outPayload) {\n    if (buf.readableBytes() < 4) return false; // 头部长度不足，等待拆包补全\n    uint32_t bodyLen = buf.peekUInt32NetOrder();\n    if (buf.readableBytes() < 4 + bodyLen) return false; // 包体未收齐\n    buf.retrieve(4);\n    outPayload = buf.retrieveAsString(bodyLen);\n    return true;\n}",
+      "pitfall_or_interview": "安全防线：解析 Length-Prefix 网络协议时，必须对读取到的 bodyLen 做上限校验（如 <= 16MB），防止恶意攻击者发送 0xFFFFFFFF 长度头瞬间把服务器内存 OOM 打爆！"
+    },
+    {
+      "day": 25,
+      "stage": "第四阶段：网络 I/O 模型、系统编程与现代工程构建",
+      "title": "高性能时间轮 (Timing Wheel) 与小根堆定时器管理海量连接超时",
+      "difficulty": 3,
+      "summary": "掌握支撑十万级并发心跳检测的 O(1) 时间轮算法与 timerfd 统一事件驱动定时器方案。",
+      "key_points": [
+        "为什么不用遍历列表踢除超时连接？十万级连接每秒遍历检查效率低下；小根堆插入删除复杂度 O(log N)，而时间轮实现插入/删除/推进均为均摊 O(1)。",
+        "单层时间轮踢空闲连接：假设 8 秒踢掉无通信连接，建立长度为 8 的环形槽，每个槽放弱引用/智能指针集合；连接每次有消息就在当前指针槽放入一份 shared_ptr，指针每走一格清空该槽即可自动析构无人续期的连接！",
+        "多层时间轮 (Hierarchical Timing Wheel)：仿照时钟秒针/分针/时针分层，轻松支持长达数天的高精度定时任务。",
+        "timerfd (Linux)：将定时器事件转化为可读文件描述符直接融入 epoll 循环，做到网络事件与定时事件零线程切换统一调度。"
+      ],
+      "code_example": "// 利用 shared_ptr 引用计数 + 环形时间轮优雅踢除空闲连接：\nstruct ConnEntry {\n    std::weak_ptr<TcpConnection> weakConn;\n    ~ConnEntry() {\n        if (auto c = weakConn.lock()) c->shutdown(); // 离开最后一个槽时自动断开\n    }\n};",
+      "pitfall_or_interview": "惊艳面试亮点：解释清楚“时间轮 + weak_ptr/shared_ptr 槽”如何实现零查找 O(1) 自动续期——收到数据时只需把 ConnEntry 的 shared_ptr 塞入新槽，旧槽过期释放时引用计数减 1 而不关闭，直到没有任何新槽持有才真正断连！"
+    },
+    {
+      "day": 26,
+      "stage": "第四阶段：网络 I/O 模型、系统编程与现代工程构建",
+      "title": "现代 CMake Target 依赖管理、导出包与跨平台动态库符号可见性",
+      "difficulty": 3,
+      "summary": "彻底摒弃全局 include_directories / link_libraries，掌握属性传递 Target-based 现代 CMake 工程实践。",
+      "key_points": [
+        "Target 中心化哲学：使用 target_include_directories / target_link_libraries / target_compile_features，严密划分 PRIVATE / PUBLIC / INTERFACE 传递边界。",
+        "FetchContent 与 find_package：声明式引入第三方依赖，以及通过 install(EXPORT ...) 生成 Config.cmake 供下游项目直接 find_package。",
+        "符号可见性 (Visibility)：Windows 默认隐藏符号需用 __declspec(dllexport/dllimport)，Linux 默认全导出需设置 CXX_VISIBILITY_PRESET hidden 减小体积并避免符号冲突。",
+        "预编译头 (target_precompile_headers) 与 Unity Build：大型 C++ 项目加速编译的立竿见影手段。"
+      ],
+      "code_example": "# 现代 CMake 导出宏自动生成：\ninclude(GenerateExportHeader)\nadd_library(net_core SHARED src/loop.cpp)\nset_target_properties(net_core PROPERTIES CXX_VISIBILITY_PRESET hidden)\ngenerate_export_header(net_core)\ntarget_compile_features(net_core PUBLIC cxx_std_20)",
+      "pitfall_or_interview": "高频编译/链接排查：为什么依赖库的头文件修改后下游一直提示找不到头？注意 PUBLIC 用于库自身与调用方接口都需要的头文件目录，PRIVATE 仅库内部使用，纯头文件库则用 INTERFACE。"
+    },
+    {
+      "day": 27,
+      "stage": "第五阶段：两大中级工程实战项目落地",
+      "title": "【实战项目一·上】高性能异步多线程日志库 AsyncLogger：前端格式流水线设计",
+      "difficulty": 4,
+      "summary": "工业级实战 1 (前半篇)：构建低延迟前端日志组件，确保业务线程写日志耗时稳定在百纳秒量级不阻塞业务。",
+      "key_points": [
+        "架构拆分：前端 (Frontend) 负责业务线程收集日志条目并快速格式化进固定块缓冲区 (FixedBuffer<4MB>)；后端 (Backend) 独立线程异步冲刷磁盘。",
+        "栈上零堆分配格式化：使用固定长度栈缓冲或 fmt/std::format_to 直接写入内存块，彻底避开每次打日志都触发 std::string 堆分配。",
+        "日志等级编译期裁剪：通过宏与枚举级别控制，低级别 Trace/Debug 日志在 Release 构建期零求值开销（避免参数表达式白白计算）。",
+        "线程局部缓冲优化 (可选)：复用 thread_local 格式化临时缓冲，进一步减少锁前准备工作时间。"
+      ],
+      "code_example": "template <int SIZE>\nclass FixedBuffer {\n    char data_[SIZE];\n    char* cur_ = data_;\npublic:\n    void append(const char* buf, size_t len) {\n        if (avail() >= len) { std::memcpy(cur_, buf, len); cur_ += len; }\n    }\n    size_t avail() const { return static_cast<size_t>((data_ + SIZE) - cur_); }\n    void reset() { cur_ = data_; }\n    const char* data() const { return data_; }\n    size_t length() const { return static_cast<size_t>(cur_ - data_); }\n};",
+      "pitfall_or_interview": "关键防线：为什么同步落盘日志会让 QPS 暴跌？因为单次文件 write/fflush 涉及用户态向内核态切换及磁盘扇区等待，一旦磁盘卡顿就会直接拖死所有业务工作线程！"
+    },
+    {
+      "day": 28,
+      "stage": "第五阶段：两大中级工程实战项目落地",
+      "title": "【实战项目一·下】AsyncLogger 后端双缓冲 (Double Buffering) 批量落盘实现",
+      "difficulty": 4,
+      "summary": "工业级实战 1 (后半篇)：实现经典双缓冲指针交换机制与批量合并写盘，兼顾百万级吞吐与突发崩溃防丢策略。",
+      "key_points": [
+        "四缓冲区轮转机制：前端持有 currentBuffer 与 nextBuffer；后端预先准备两块空闲缓冲区 newBuffer1 与 newBuffer2。",
+        "极短临界区交换：当前端写满 4MB 或后端 3 秒定时唤醒时，加锁后仅通过 std::move 交换指针，拿回空闲缓冲后立刻解锁，锁内耗时低于 1 微秒！",
+        "防内存暴涨保护 (Drop Policy)：如果磁盘彻底堵死导致待写队列超过 25 个块，及时丢弃多余普通日志并记录“日志丢弃警告”，避免拖垮进程 OOM。",
+        "滚动切割与崩溃冲刷：按文件大小 (如 100MB) 与跨天自动切分文件；注册 atexit / 信号回调在进程退出前冲刷末尾缓冲。"
+      ],
+      "code_example": "void AsyncLogging::threadFunc() {\n    BufferPtr newBuf1 = std::make_unique<LargeBuffer>();\n    BufferPtr newBuf2 = std::make_unique<LargeBuffer>();\n    BufferVector buffersToWrite;\n    while (running_) {\n        {\n            std::unique_lock lk(mtx_);\n            if (buffers_.empty()) cv_.wait_for(lk, std::chrono::seconds(3));\n            buffers_.push_back(std::move(currentBuffer_));\n            currentBuffer_ = std::move(newBuf1);\n            buffersToWrite.swap(buffers_); // 指针整表交换，锁外再慢速写磁盘！\n            if (!nextBuffer_) nextBuffer_ = std::move(newBuf2);\n        }\n        for (const auto& buf : buffersToWrite) output_.append(buf->data(), buf->length());\n        // 回收复用 newBuf1 / newBuf2 ...\n    }\n}",
+      "pitfall_or_interview": "高阶细节：当进程收到 SIGSEGV 崩溃时，双缓冲里还剩半块未写入的日志怎么办？在崩溃信号处理器中应直接用 async-signal-safe 的 ::write() 把当前缓冲硬刷入崩溃日志文件！"
+    },
+    {
+      "day": 29,
+      "stage": "第五阶段：两大中级工程实战项目落地",
+      "title": "【实战项目二·上】基于 Reactor 的高并发 HTTP/1.1 服务器：状态机解析报文",
+      "difficulty": 4,
+      "summary": "工业级实战 2 (前半篇)：用有限状态机 (FSM) 编写零正则、抗半包拆包的工业级 HTTP 请求行、Header 与 Body 解析器。",
+      "key_points": [
+        "为什么用状态机而非一次性正则？网络数据包可能分多次到达（如 Header 只传了一半），有限状态机记录当前停留在 REQUEST_LINE / HEADERS / BODY / GOT_ALL 状态，可随时断点续解。",
+        "零拷贝解析优化：在 RingBuffer 未释放前，利用 std::string_view 直接指向缓冲区内部切片解析 Method、Path、Query 与 Header 键值对。",
+        "Keep-Alive 长连接判定：解析 Connection 头与 HTTP/1.0/1.1 默认行为，决定响应完是否复用同一 TCP 连接继续处理下一请求。",
+        "畸形请求防御：限制请求行最大长度 (如 8KB)、Header 数量上限 (如 100 条) 与 Content-Length 合法性，防慢速攻击。"
+      ],
+      "code_example": "enum class ParseState { ExpectRequestLine, ExpectHeaders, ExpectBody, GotAll };\n\nbool HttpContext::parseRequest(RingBuffer& buf) {\n    bool hasMore = true;\n    while (hasMore) {\n        if (state_ == ParseState::ExpectRequestLine) {\n            const char* crlf = buf.findCRLF();\n            if (!crlf) { hasMore = false; }\n            else { parseRequestLine(buf.peek(), crlf); buf.retrieveUntil(crlf + 2); state_ = ParseState::ExpectHeaders; }\n        } else if (state_ == ParseState::ExpectHeaders) { /* 解析头直到空行 \\r\\n */ }\n    }\n    return true;\n}",
+      "pitfall_or_interview": "HTTP 解析经典陷阱：遇到 \\r\\n\\r\\n 后绝不能直接把缓冲区剩余数据全部丢掉！因为管道化 (Pipelining) 请求或下一个 Keep-Alive 请求的字节可能已经紧跟在后面了。"
+    },
+    {
+      "day": 30,
+      "stage": "第五阶段：两大中级工程实战项目落地",
+      "title": "【实战项目二·下】HTTP 服务器主从 Reactor 线程池模型、Keep-Alive 与压测调优",
+      "difficulty": 5,
+      "summary": "工业级实战 2 (后半篇)：整合 Main-Sub Reactor 多核调度、静态文件零拷贝发送与 wrk 压测十万 QPS 调优总结。",
+      "key_points": [
+        "主从 Reactor (Main-Sub Reactor)：MainLoop 专职 accept 新连接并按 Round-Robin 轮询分发给多个 SubLoop 工作线程，充分发挥多核横向扩展能力。",
+        "SO_REUSEPORT 负载均衡 (可选)：多个线程绑定同一端口，让内核直接把 SYN 握手分发给不同线程，消除单线程 Accept 瓶颈。",
+        "静态文件发送优化：避免先把 100MB 文件读入用户态内存再 write，结合 ::sendfile() 或 mmap 直接从内核 PageCache 零拷贝发送至网卡驱动。",
+        "压测与系统调优：使用 wrk/hey 压测工具，配合调整 ulimit -n 文件描述符上限、somaxconn 全连接队列、TCP_NODELAY 禁用 Nagle 降低小包延迟。"
+      ],
+      "code_example": "// 主从 Reactor 连接分发核心逻辑：\nvoid TcpServer::newConnection(int sockfd, const InetAddress& peerAddr) {\n    EventLoop* ioLoop = threadPool_->getNextLoop(); // Round-Robin 挑选 SubReactor\n    auto conn = std::make_shared<TcpConnection>(ioLoop, sockfd, peerAddr);\n    conn->setMessageCallback(httpCallback_);\n    // 切入所属 SubLoop 线程完成 epoll 注册与时间轮挂载：\n    ioLoop->runInLoop([conn]() { conn->connectEstablished(); });\n}",
+      "pitfall_or_interview": "结业总结：中级 C++ 工程师的核心分水岭在于“把语言机制转化为可靠的高并发系统工程”——从内存管理、泛型约束、协程线程池一路打通到异步日志与 Reactor 服务器，接下来你已具备冲击高级底层架构的完整底气！"
+    }
+  ]
+}
