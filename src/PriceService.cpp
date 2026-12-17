@@ -14,6 +14,237 @@
 #include <QDateTime>
 #include <QDate>
 
+namespace {
+bool isDefaultJinPrimaryUrl(const QString &rawUrl) {
+    const QString trimmed = rawUrl.trimmed();
+    return trimmed.isEmpty() || trimmed.contains(QStringLiteral("jin.20021002.xyz"), Qt::CaseInsensitive);
+}
+
+double jsonNumberOrString(const QJsonValue &val) {
+    if (val.isDouble())
+        return val.toDouble();
+    return val.toString().toDouble();
+}
+} // namespace
+
+QVector<PriceFetchCandidate> PriceService::buildCandidates(const QString &type) {
+    const QString t = type.trimmed().toLower();
+    const QString norm = (t == QStringLiteral("xau")) ? QStringLiteral("gj") : t;
+    QVector<PriceFetchCandidate> out;
+
+    auto appendJinPrimary = [&](int timeoutMs) {
+        const QString tpl = AppSettings::instance().primaryPriceUrl();
+        const QUrl u(tpl.arg(norm));
+        if (u.isValid()) {
+            PriceFetchCandidate c;
+            c.url = u;
+            c.allowProxy = !isDefaultJinPrimaryUrl(tpl);
+            c.timeoutMs = timeoutMs;
+            c.slot = out.size();
+            out.append(c);
+        }
+    };
+
+    if (norm == QStringLiteral("cmb")) {
+        appendJinPrimary(3000);
+        PriceFetchCandidate cmbOfficial;
+        cmbOfficial.url = QUrl(QStringLiteral("https://m.cmbchina.com/api/rate/gold"));
+        cmbOfficial.allowProxy = false;
+        cmbOfficial.timeoutMs = 3000;
+        cmbOfficial.slot = out.size();
+        out.append(cmbOfficial);
+        return out;
+    }
+
+    if (norm == QStringLiteral("gj")) {
+        const QString rawPrimary = AppSettings::instance().primaryPriceUrl();
+        const bool customPrimary = !isDefaultJinPrimaryUrl(rawPrimary);
+        if (customPrimary) {
+            appendJinPrimary(3000);
+        }
+
+        // Direct Sina Global XAU feed (~0.1-0.25s, live uncached) ahead of default jin wrapper
+        PriceFetchCandidate sina;
+        sina.url = QUrl(QStringLiteral("https://hq.sinajs.cn/list=hf_XAU"));
+        sina.referer = QStringLiteral("https://finance.sina.com.cn");
+        sina.allowProxy = false;
+        sina.timeoutMs = 2500;
+        sina.slot = out.size();
+        out.append(sina);
+
+        const QUrl b1(AppSettings::instance().backupPriceUrl1());
+        if (b1.isValid()) {
+            PriceFetchCandidate c1;
+            c1.url = b1;
+            c1.allowProxy = true;
+            c1.timeoutMs = 3500;
+            c1.slot = out.size();
+            out.append(c1);
+        }
+
+        if (!customPrimary) {
+            appendJinPrimary(2500);
+        }
+
+        const QUrl b2(AppSettings::instance().backupPriceUrl2());
+        if (b2.isValid()) {
+            PriceFetchCandidate c2;
+            c2.url = b2;
+            c2.allowProxy = true;
+            c2.timeoutMs = 3500;
+            c2.slot = out.size();
+            out.append(c2);
+        }
+        return out;
+    }
+
+    // Domestic single-bank accumulation gold (zs, ms, cib, icbc, ccb, abc, boc, cgb, jd)
+    appendJinPrimary(3500);
+    return out;
+}
+
+void PriceService::configureProxyForCandidate(QNetworkAccessManager *nam,
+                                              const PriceFetchCandidate &cand,
+                                              bool forceDirectFallback) {
+    if (!nam)
+        return;
+    const auto &s = AppSettings::instance();
+    const bool wantProxy = cand.allowProxy && !forceDirectFallback
+                           && s.proxyEnabled()
+                           && !s.proxyHost().trimmed().isEmpty()
+                           && s.proxyPort() > 0;
+    if (wantProxy) {
+        const QNetworkProxy cur = nam->proxy();
+        if (cur.type() != QNetworkProxy::HttpProxy
+            || cur.hostName() != s.proxyHost().trimmed()
+            || cur.port() != static_cast<quint16>(s.proxyPort())) {
+            nam->setProxy(QNetworkProxy(QNetworkProxy::HttpProxy,
+                                        s.proxyHost().trimmed(),
+                                        static_cast<quint16>(s.proxyPort())));
+        }
+    } else if (nam->proxy().type() != QNetworkProxy::NoProxy) {
+        nam->setProxy(QNetworkProxy(QNetworkProxy::NoProxy));
+    }
+}
+
+bool PriceService::parseQuotePayload(const QByteArray &data,
+                                     const QString &type,
+                                     double &outPrice,
+                                     double &outChange,
+                                     QString &outName,
+                                     QString &outCurrency) {
+    outPrice = 0.0;
+    outChange = 0.0;
+    outName.clear();
+    outCurrency.clear();
+
+    const QString norm = (type.trimmed().toLower() == QStringLiteral("xau"))
+                             ? QStringLiteral("gj")
+                             : type.trimmed().toLower();
+    const bool isIntl = (norm == QStringLiteral("gj"));
+
+    // 1. 新浪财经国际金返回格式 (纯文本: var hq_str_hf_XAU="...";)
+    if (data.contains("var hq_str_") && isIntl) {
+        const QString text = QString::fromLocal8Bit(data);
+        const int q1 = text.indexOf(QLatin1Char('"'));
+        const int q2 = text.lastIndexOf(QLatin1Char('"'));
+        if (q1 != -1 && q2 > q1 && text.contains(QStringLiteral("hf_XAU"))) {
+            const QString payload = text.mid(q1 + 1, q2 - q1 - 1);
+            const QStringList parts = payload.split(QLatin1Char(','));
+            if (parts.size() >= 2) {
+                const double price = parts.at(0).toDouble();
+                double prevClose = parts.at(1).toDouble();
+                if (prevClose <= 0.0 && parts.size() > 7)
+                    prevClose = parts.at(7).toDouble();
+                if (price > 0.0) {
+                    outPrice = price;
+                    outChange = (prevClose > 0.0) ? (price - prevClose) : 0.0;
+                    outName = canonicalSourceName(norm);
+                    outCurrency = QStringLiteral("USD");
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 2. JSON 格式解析
+    QJsonParseError parseError;
+    const QJsonDocument doc = QJsonDocument::fromJson(data, &parseError);
+    if (parseError.error != QJsonParseError::NoError || !doc.isObject())
+        return false;
+
+    const QJsonObject root = doc.object();
+
+    // 2.1 jin 格式: {"code":200, "data":{"price":..., "change":..., "name":...}}
+    if (root.contains(QStringLiteral("data")) && root.value(QStringLiteral("data")).isObject()) {
+        const QJsonObject d = root.value(QStringLiteral("data")).toObject();
+        if (d.contains(QStringLiteral("price"))) {
+            const double price = jsonNumberOrString(d.value(QStringLiteral("price")));
+            if (price > 0.0) {
+                outPrice = price;
+                outChange = jsonNumberOrString(d.value(QStringLiteral("change")));
+                outName = d.value(QStringLiteral("name")).toString();
+                if (outName.isEmpty())
+                    outName = canonicalSourceName(norm);
+                outCurrency = d.value(QStringLiteral("currency")).toString();
+                return true;
+            }
+        }
+    }
+
+    // 2.2 招行官方接口: {"body":{"data":[{"variety":"Au99.99", "curPrice":...}]}}
+    if (root.contains(QStringLiteral("body")) && norm == QStringLiteral("cmb")) {
+        const QJsonArray items =
+            root.value(QStringLiteral("body")).toObject().value(QStringLiteral("data")).toArray();
+        for (const QJsonValue &v : items) {
+            const QJsonObject it = v.toObject();
+            if (it.value(QStringLiteral("variety")).toString() == QStringLiteral("Au99.99")) {
+                const double price = jsonNumberOrString(it.value(QStringLiteral("curPrice")));
+                const double change = jsonNumberOrString(it.value(QStringLiteral("upDown")));
+                if (price > 0.0) {
+                    outPrice = price;
+                    outChange = change;
+                    outName = canonicalSourceName(norm);
+                    outCurrency = QStringLiteral("¥");
+                    return true;
+                }
+                break;
+            }
+        }
+    }
+
+    // 2.3 gold-api.com 格式 (国际金): {"price": 4336.5, ...}
+    if (root.contains(QStringLiteral("price")) && !root.contains(QStringLiteral("data")) && isIntl) {
+        const double price = jsonNumberOrString(root.value(QStringLiteral("price")));
+        if (price > 0.0) {
+            outPrice = price;
+            outChange = 0.0;
+            outName = root.value(QStringLiteral("name")).toString();
+            if (outName.isEmpty())
+                outName = canonicalSourceName(norm);
+            outCurrency = QStringLiteral("USD");
+            return true;
+        }
+    }
+
+    // 2.4 goldprice.dev 格式 (国际金): {"symbols":[{"price": ...}]}
+    if (root.contains(QStringLiteral("symbols")) && isIntl) {
+        const QJsonArray arr = root.value(QStringLiteral("symbols")).toArray();
+        if (!arr.isEmpty()) {
+            const double price = jsonNumberOrString(arr.at(0).toObject().value(QStringLiteral("price")));
+            if (price > 0.0) {
+                outPrice = price;
+                outChange = 0.0;
+                outName = canonicalSourceName(norm);
+                outCurrency = QStringLiteral("USD");
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
 PriceService::PriceService(QObject *parent) : QObject(parent) {
     // 构造函数保持空：所有资源在 start()/ensureXxx 中创建（规避启动期 0xc0000005）
     Logger::info(QStringLiteral("PriceService ctor: empty OK"));
@@ -172,6 +403,7 @@ void PriceService::setInterval(int intervalMs) {
 
 void PriceService::forceRefresh() {
     abortPending();
+    m_sourceCooldown.reset();
     requestChartSeed();
     requestPrice();
 }
@@ -187,8 +419,10 @@ void PriceService::onChartSeedTimer() {
 void PriceService::onWatchdog() {
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
 
-    if (m_pendingReply && m_requestStartMs > 0 && (now - m_requestStartMs) > 10000) {
-        qWarning() << "PriceService: request hung >10s, abort";
+    const qint64 stallLimitMs = qMax(5000LL, static_cast<qint64>(m_activeRequestTimeoutMs) + 1500LL);
+    if (m_pendingReply && m_requestStartMs > 0 && (now - m_requestStartMs) > stallLimitMs) {
+        qWarning() << "PriceService: request hung >" << stallLimitMs << "ms, abort";
+        m_sourceCooldown.markFailed(m_backupIndex, now, 30000);
         abortPending();
         requestPrice();
         return;
@@ -199,9 +433,10 @@ void PriceService::onWatchdog() {
         const qint64 elapsed = now - m_lastSuccessMs;
         Logger::warn(QStringLiteral("PriceService watchdog: no success for %1 ms").arg(elapsed));
         abortPending();
-        if (elapsed > 60000LL) {
+        if (elapsed > 60000LL && !m_pendingReply) {
             Logger::warn(QStringLiteral("PriceService watchdog: recreating network manager after 60s failure"));
             recreateNetworkManager();
+            m_sourceCooldown.reset();
         }
         requestPrice();
     }
@@ -259,12 +494,15 @@ void PriceService::requestChartSeed() {
         return;
     if (m_pendingChart)
         return;
-    if (!m_network)
-        m_network = new QNetworkAccessManager(this);
+
+    const QString tpl = AppSettings::instance().chartUrl();
+    PriceFetchCandidate chartCand;
+    chartCand.url = QUrl(tpl.arg(currentTypeCode()));
+    chartCand.allowProxy = !tpl.contains(QStringLiteral("jin.20021002.xyz"), Qt::CaseInsensitive);
+    configureProxyForCandidate(m_network, chartCand, false);
 
     // 全日分时：https://jin.20021002.xyz/api.php?action=chart&type=zs
-    const QUrl url(AppSettings::instance().chartUrl().arg(currentTypeCode()));
-    QNetworkRequest request(url);
+    QNetworkRequest request(chartCand.url);
     request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("GoldPriceBarLite/0.1.5"));
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     request.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
@@ -359,19 +597,29 @@ void PriceService::onChartSeedFinished(QNetworkReply *reply) {
 }
 
 void PriceService::requestPrice() {
-    // 卡住的请求超过 8s 则放弃，避免永不更新
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    // 卡住的请求超过超时上限则放弃，避免永不更新
     if (m_pendingReply) {
-        const qint64 now = QDateTime::currentMSecsSinceEpoch();
-        if (m_requestStartMs > 0 && (now - m_requestStartMs) > 8000)
+        const qint64 stallMs = qMax(4500LL, static_cast<qint64>(m_activeRequestTimeoutMs) + 1000LL);
+        if (m_requestStartMs > 0 && (now - m_requestStartMs) > stallMs) {
+            m_sourceCooldown.markFailed(m_backupIndex, now, 30000);
             abortPending();
-        else
+        } else {
             return;
+        }
     }
-    m_backupIndex = 0;
-    requestPriceFromBackup(0);
+
+    const QString type = currentTypeCode();
+    if (m_lastTargetType != type) {
+        m_lastTargetType = type;
+        m_sourceCooldown.reset();
+    }
+    m_activeCandidates = buildCandidates(type);
+    const int firstIdx = m_sourceCooldown.selectFirstAvailable(m_activeCandidates.size(), now);
+    requestPriceFromBackup(firstIdx, false);
 }
 
-void PriceService::requestPriceFromBackup(int backupIndex) {
+void PriceService::requestPriceFromBackup(int candidateIndex, bool forceDirectFallback) {
     ensureNetwork();
     if (!m_network) {
         emit fetchFailed(tr("网络组件未初始化"));
@@ -380,77 +628,38 @@ void PriceService::requestPriceFromBackup(int backupIndex) {
     if (m_pendingReply)
         return;
 
-    m_backupIndex = backupIndex;
-    QUrl url;
-    QString refererHeader;
     const QString type = currentTypeCode();
-
-    if (type == QStringLiteral("cmb")) {
-        // 招商银行: 0=jin主源, 1=招行官方接口
-        if (backupIndex == 0) {
-            url = QUrl(AppSettings::instance().primaryPriceUrl().arg(type));
-        } else if (backupIndex == 1) {
-            url = QUrl(QStringLiteral("https://m.cmbchina.com/api/rate/gold"));
-        } else {
-            ++m_consecutiveFail;
-            emit fetchFailed(tr("刷新中..."));
-            if (m_timer && m_consecutiveFail >= 3) {
-                const int backoff = qMin(m_intervalMs * 2, 15000);
-                m_timer->setInterval(qMax(m_intervalMs, backoff));
-            }
-            return;
-        }
-    } else if (type == QStringLiteral("gj") || type == QStringLiteral("xau")) {
-        // 国际金现货: 0=jin主源, 1=新浪hf_XAU, 2=gold-api, 3=goldprice.dev
-        if (backupIndex == 0) {
-            url = QUrl(AppSettings::instance().primaryPriceUrl().arg(type));
-        } else if (backupIndex == 1) {
-            url = QUrl(QStringLiteral("https://hq.sinajs.cn/list=hf_XAU"));
-            refererHeader = QStringLiteral("https://finance.sina.com.cn");
-        } else if (backupIndex == 2) {
-            url = QUrl(AppSettings::instance().backupPriceUrl1());
-        } else if (backupIndex == 3) {
-            url = QUrl(AppSettings::instance().backupPriceUrl2());
-        } else {
-            ++m_consecutiveFail;
-            emit fetchFailed(tr("刷新中..."));
-            if (m_timer && m_consecutiveFail >= 3) {
-                const int backoff = qMin(m_intervalMs * 2, 15000);
-                m_timer->setInterval(qMax(m_intervalMs, backoff));
-            }
-            return;
-        }
-    } else {
-        // 国内各家银行积存金 (zs, ms, cib, icbc, ccb, abc, boc, cgb, jd 等)
-        // 严格锁定设置中勾选的单一银行品种，绝不轮询或切换至其他品种，确保不滚动
-        if (backupIndex == 0) {
-            url = QUrl(AppSettings::instance().primaryPriceUrl().arg(type));
-        } else {
-            ++m_consecutiveFail;
-            emit fetchFailed(tr("刷新中..."));
-            if (m_timer && m_consecutiveFail >= 3) {
-                const int backoff = qMin(m_intervalMs * 2, 15000);
-                m_timer->setInterval(qMax(m_intervalMs, backoff));
-            }
-            return;
-        }
+    if (m_activeCandidates.isEmpty()) {
+        m_activeCandidates = buildCandidates(type);
     }
 
-    QNetworkRequest request(url);
+    if (candidateIndex < 0 || candidateIndex >= m_activeCandidates.size()) {
+        ++m_consecutiveFail;
+        emit fetchFailed(tr("刷新中..."));
+        if (m_timer && m_consecutiveFail >= 3) {
+            const int backoff = qMin(m_intervalMs * 2, 15000);
+            m_timer->setInterval(qMax(m_intervalMs, backoff));
+        }
+        return;
+    }
+
+    m_backupIndex = candidateIndex;
+    m_retriedDirectForCandidate = forceDirectFallback;
+    const PriceFetchCandidate &cand = m_activeCandidates.at(candidateIndex);
+    configureProxyForCandidate(m_network, cand, forceDirectFallback);
+
+    QNetworkRequest request(cand.url);
     request.setHeader(QNetworkRequest::UserAgentHeader,
         QStringLiteral("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"));
-    if (!refererHeader.isEmpty()) {
-        request.setRawHeader("Referer", refererHeader.toUtf8());
+    if (!cand.referer.isEmpty()) {
+        request.setRawHeader("Referer", cand.referer.toUtf8());
     }
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     request.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
-    request.setTransferTimeout(8000);
+    m_activeRequestTimeoutMs = qMax(1500, cand.timeoutMs);
+    request.setTransferTimeout(m_activeRequestTimeoutMs);
     request.setRawHeader("Accept", "*/*");
 
-    // Logger::info(QStringLiteral("PriceService: request URL %1 idx=%2 (target: %3)")
-    //         .arg(url.toString())
-    //         .arg(backupIndex)
-    //         .arg(type));
     QNetworkReply *reply = m_network->get(request);
     m_pendingReply = reply;
     m_requestStartMs = QDateTime::currentMSecsSinceEpoch();
@@ -484,7 +693,7 @@ bool PriceService::applyPrice(double price, double change, const QString &name, 
     m_hasValidPrice = true;
     m_consecutiveFail = 0;
     m_lastSuccessMs = QDateTime::currentMSecsSinceEpoch();
-    m_backupIndex = 0;
+    m_sourceCooldown.markSucceeded(m_backupIndex);
     // 恢复用户设定刷新周期
     if (m_timer && m_intervalMs > 0 && m_timer->interval() != m_intervalMs)
         m_timer->setInterval(m_intervalMs);
@@ -511,19 +720,13 @@ void PriceService::onNetworkFinished(QNetworkReply *reply) {
 
     const int tried = m_backupIndex;
     const QString type = currentTypeCode();
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
 
-    auto tryNext = [this, tried, type]() {
-        int maxTry = 0;
-        if (type == QStringLiteral("cmb")) {
-            maxTry = 1;
-        } else if (type == QStringLiteral("gj") || type == QStringLiteral("xau")) {
-            maxTry = 3;
-        } else {
-            maxTry = 0; // 国内银行仅请求当前单一选定品种，绝不轮询或滚动至其他品种
-        }
-
-        if (tried < maxTry) {
-            QTimer::singleShot(200, this, [this, tried]() { requestPriceFromBackup(tried + 1); });
+    auto tryNext = [this, tried, nowMs]() {
+        m_sourceCooldown.markFailed(tried, nowMs, 30000);
+        const int nextIdx = m_sourceCooldown.nextAvailableAfter(tried, m_activeCandidates.size(), nowMs);
+        if (nextIdx >= 0) {
+            QTimer::singleShot(100, this, [this, nextIdx]() { requestPriceFromBackup(nextIdx, false); });
             return;
         }
         ++m_consecutiveFail;
@@ -537,13 +740,12 @@ void PriceService::onNetworkFinished(QNetworkReply *reply) {
     if (reply->error() != QNetworkReply::NoError) {
         if (reply->error() != QNetworkReply::OperationCanceledError) {
             Logger::warn(QStringLiteral("Price fetch error (src %1): %2").arg(tried).arg(reply->errorString()));
-            // 若发生网络错误且当前使用了代理，退为不使用代理直连并立即重试
-            if (m_network && m_network->proxy().type() != QNetworkProxy::NoProxy) {
+            // 若当前候选启用了代理且连接代理失败，先直连重试当前候选一次再冷却切源
+            if (m_network && m_network->proxy().type() != QNetworkProxy::NoProxy && !m_retriedDirectForCandidate) {
                 Logger::warn(
-                    QStringLiteral("PriceService: proxy connection failed (%1), falling back to NoProxy direct")
-                        .arg(reply->errorString()));
-                m_network->setProxy(QNetworkProxy(QNetworkProxy::NoProxy));
-                QTimer::singleShot(200, this, [this]() { requestPrice(); });
+                    QStringLiteral("PriceService: proxy connection failed (%1), retrying candidate %2 direct")
+                        .arg(reply->errorString()).arg(tried));
+                QTimer::singleShot(100, this, [this, tried]() { requestPriceFromBackup(tried, true); });
                 reply->deleteLater();
                 return;
             }
@@ -555,86 +757,14 @@ void PriceService::onNetworkFinished(QNetworkReply *reply) {
 
     const QByteArray data = reply->readAll();
     reply->deleteLater();
-    // Logger::info(QStringLiteral("PriceService: onNetworkFinished idx=%1 err=%2 bytes=%3")
-    //         .arg(tried)
-    //         .arg(reply->error())
-    //         .arg(data.size()));
 
-    // 1. 新浪财经国际金返回格式 (纯文本: var hq_str_...="...";)
-    if (data.contains("var hq_str_") && (type == QStringLiteral("gj") || type == QStringLiteral("xau"))) {
-        const QString text = QString::fromLocal8Bit(data);
-        const int q1 = text.indexOf(QLatin1Char('"'));
-        const int q2 = text.lastIndexOf(QLatin1Char('"'));
-        if (q1 != -1 && q2 > q1) {
-            const QString payload = text.mid(q1 + 1, q2 - q1 - 1);
-            const QStringList parts = payload.split(QLatin1Char(','));
-            if (parts.size() >= 2 && text.contains(QStringLiteral("hf_XAU"))) {
-                // 伦敦金现货: parts[0]=最新价, parts[1]=昨收结算价
-                const double price = parts.at(0).toDouble();
-                const double prevClose = parts.at(1).toDouble();
-                const double change = (prevClose > 0.0) ? (price - prevClose) : 0.0;
-                if (applyPrice(price, change, canonicalSourceName(type), QStringLiteral("USD")))
-                    return;
-            }
-        }
-    }
-
-    // 2. JSON 格式解析
-    QJsonParseError parseError;
-    const QJsonDocument doc = QJsonDocument::fromJson(data, &parseError);
-    if (parseError.error == QJsonParseError::NoError && doc.isObject()) {
-        const QJsonObject root = doc.object();
-
-        // 2.1 主源 jin 格式: {"code":200, "data":{"price":..., "change":..., "name":...}}
-        if (root.contains(QStringLiteral("data")) && root.value(QStringLiteral("data")).isObject()) {
-            const QJsonObject d = root.value(QStringLiteral("data")).toObject();
-            if (d.contains(QStringLiteral("price"))) {
-                const double price = d.value(QStringLiteral("price")).toDouble();
-                const double change = d.value(QStringLiteral("change")).toDouble();
-                const QString currency = d.value(QStringLiteral("currency")).toString();
-                if (applyPrice(price, change, canonicalSourceName(type), currency))
-                    return;
-            }
-        }
-
-        // 2.2 招行官方接口: {"body":{"data":[{"variety":"Au99.99", "curPrice":...}]}}
-        if (root.contains(QStringLiteral("body")) && type == QStringLiteral("cmb")) {
-            const QJsonArray items =
-                root.value(QStringLiteral("body")).toObject().value(QStringLiteral("data")).toArray();
-            for (const QJsonValue &v : items) {
-                const QJsonObject it = v.toObject();
-                if (it.value(QStringLiteral("variety")).toString() == QStringLiteral("Au99.99")) {
-                    double price = it.value(QStringLiteral("curPrice")).toString().toDouble();
-                    if (price <= 0.0)
-                        price = it.value(QStringLiteral("curPrice")).toDouble();
-                    double change = it.value(QStringLiteral("upDown")).toString().toDouble();
-                    if (qFuzzyIsNull(change))
-                        change = it.value(QStringLiteral("upDown")).toDouble();
-                    if (applyPrice(price, change, canonicalSourceName(type), QStringLiteral("¥")))
-                        return;
-                    break;
-                }
-            }
-        }
-
-        // 2.3 gold-api.com 格式 (国际金): {"price": 4336.5, ...}
-        if (root.contains(QStringLiteral("price")) && !root.contains(QStringLiteral("data")) &&
-            (type == QStringLiteral("gj") || type == QStringLiteral("xau"))) {
-            const double price = root.value(QStringLiteral("price")).toDouble();
-            if (applyPrice(price, 0.0, canonicalSourceName(type), QStringLiteral("USD")))
-                return;
-        }
-
-        // 2.4 goldprice.dev 格式 (国际金): {"symbols":[{"price": ...}]}
-        if (root.contains(QStringLiteral("symbols")) &&
-            (type == QStringLiteral("gj") || type == QStringLiteral("xau"))) {
-            const QJsonArray arr = root.value(QStringLiteral("symbols")).toArray();
-            if (!arr.isEmpty()) {
-                const double price = arr.at(0).toObject().value(QStringLiteral("price")).toString().toDouble();
-                if (applyPrice(price, 0.0, canonicalSourceName(type), QStringLiteral("USD")))
-                    return;
-            }
-        }
+    double price = 0.0;
+    double change = 0.0;
+    QString parsedName;
+    QString parsedCurrency;
+    if (parseQuotePayload(data, type, price, change, parsedName, parsedCurrency)
+        && applyPrice(price, change, canonicalSourceName(type), parsedCurrency)) {
+        return;
     }
 
     tryNext();
@@ -646,12 +776,14 @@ void PriceService::requestHistorySeed() {
         return;
     if (m_historySeeded || m_pendingHistory)
         return;
-    if (!m_network)
-        m_network = new QNetworkAccessManager(this);
+
+    PriceFetchCandidate histCand;
+    histCand.url = QUrl(QStringLiteral("https://freegoldapi.com/data/latest.json"));
+    histCand.allowProxy = true;
+    configureProxyForCandidate(m_network, histCand, false);
 
     // freegoldapi：长期日线（含近年 Yahoo 日线），用于填充 MA5日/MA20日
-    const QUrl url(QStringLiteral("https://freegoldapi.com/data/latest.json"));
-    QNetworkRequest request(url);
+    QNetworkRequest request(histCand.url);
     request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("GoldPriceBarLite/1.3.10"));
     request.setTransferTimeout(20000);
     QNetworkReply *reply = m_network->get(request);

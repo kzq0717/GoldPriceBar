@@ -118,14 +118,10 @@ int main(int argc, char *argv[]) {
     });
 
     engine.rootContext()->setContextProperty(QStringLiteral("bridge"), &bridge);
+    bridge.setQmlEngine(&engine);
 
+    // 仅在启动时加载轻量浮窗 PriceBar，其余重型 QML 窗口全部按需懒加载并在关闭后自动回收资源
     engine.load(QUrl(QStringLiteral("qrc:/qml/PriceBar.qml")));
-    engine.load(QUrl(QStringLiteral("qrc:/qml/SentimentWindow.qml")));
-    engine.load(QUrl(QStringLiteral("qrc:/qml/SettingsWindow.qml")));
-    engine.load(QUrl(QStringLiteral("qrc:/qml/AgentWindow.qml")));
-    engine.load(QUrl(QStringLiteral("qrc:/qml/AgentNotificationCard.qml")));
-    engine.load(QUrl(QStringLiteral("qrc:/qml/AgentAiChatWindow.qml")));
-    engine.load(QUrl(QStringLiteral("qrc:/qml/SimulatedTradesWindow.qml")));
 
     const auto rootObjs = engine.rootObjects();
     if (rootObjs.isEmpty()) {
@@ -142,24 +138,6 @@ int main(int argc, char *argv[]) {
         if (name == QLatin1String("priceBarWindow") || (name.isEmpty() && title == QStringLiteral("GoldPriceBar"))) {
             bridge.setPriceBarWindow(win);
             Logger::info(QStringLiteral("Bound PriceBar QQuickWindow (title: %1)").arg(title));
-        } else if (name == QLatin1String("sentimentWindow") || (name.isEmpty() && title.contains(QStringLiteral("舆情")))) {
-            bridge.setSentimentWindow(win);
-            Logger::info(QStringLiteral("Bound SentimentWindow QQuickWindow (title: %1)").arg(title));
-        } else if (name == QLatin1String("settingsWindow") || (name.isEmpty() && title.contains(QStringLiteral("设置")))) {
-            bridge.setSettingsWindow(win);
-            Logger::info(QStringLiteral("Bound SettingsWindow QQuickWindow (title: %1)").arg(title));
-        } else if (name == QLatin1String("agentWindow") || (name.isEmpty() && title.contains(QStringLiteral("Agent")))) {
-            bridge.setAgentWindow(win);
-            Logger::info(QStringLiteral("Bound AgentWindow QQuickWindow (title: %1)").arg(title));
-        } else if (name == QLatin1String("agentCardWindow") || (name.isEmpty() && title.contains(QStringLiteral("AgentCard")))) {
-            bridge.setAgentCardWindow(win);
-            Logger::info(QStringLiteral("Bound AgentCard QQuickWindow (title: %1)").arg(title));
-        } else if (name == QLatin1String("simulatedTradesWindow") || (name.isEmpty() && title.contains(QStringLiteral("模拟交易")))) {
-            bridge.setSimulatedTradesWindow(win);
-            Logger::info(QStringLiteral("Bound SimulatedTradesWindow QQuickWindow (title: %1)").arg(title));
-        } else if (name == QLatin1String("agentChatWindow") || (name.isEmpty() && title.contains(QStringLiteral("问答")))) {
-            bridge.setAgentChatWindow(win);
-            Logger::info(QStringLiteral("Bound AgentChatWindow QQuickWindow (title: %1)").arg(title));
         }
     }
 

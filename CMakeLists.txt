@@ -110,8 +110,11 @@ if(GOLDSDK_BUILD_TESTS)
     target_include_directories(goldbar_test_agent PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
     )
+    target_compile_definitions(goldbar_test_agent PRIVATE
+        GOLDBAR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    )
     target_link_libraries(goldbar_test_agent PRIVATE
-        Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Sql
+        Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Sql Qt6::Qml Qt6::Quick Qt6::QuickControls2
     )
     target_compile_features(goldbar_test_agent PRIVATE cxx_std_17)
     if(MSVC)
@@ -138,6 +141,47 @@ if(GOLDSDK_BUILD_TESTS)
         target_compile_options(goldbar_test_publish PRIVATE /utf-8 /FS)
     endif()
     add_test(NAME goldbar_test_publish COMMAND goldbar_test_publish)
+
+    add_executable(goldbar_test_pnl
+        tests/test_position_pnl.cpp
+        src/AppSettings.h src/AppSettings.cpp
+    )
+    target_include_directories(goldbar_test_pnl PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(goldbar_test_pnl PRIVATE
+        Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network
+    )
+    target_compile_features(goldbar_test_pnl PRIVATE cxx_std_17)
+    if(MSVC)
+        target_compile_options(goldbar_test_pnl PRIVATE /utf-8 /FS)
+    endif()
+    add_test(NAME goldbar_test_pnl COMMAND goldbar_test_pnl)
+
+    add_executable(goldbar_test_price_service
+        tests/test_price_service.cpp
+        src/PriceService.h src/PriceService.cpp
+        src/AppSettings.h src/AppSettings.cpp
+        src/HistoryCache.h src/HistoryCache.cpp
+        src/ExtremeDatabase.h src/ExtremeDatabase.cpp
+        src/Logger.h src/Logger.cpp
+    )
+    target_include_directories(goldbar_test_price_service PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/sdk/include
+    )
+    target_compile_definitions(goldbar_test_price_service PRIVATE
+        GOLDBAR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    target_link_libraries(goldbar_test_price_service PRIVATE
+        goldsdk
+        Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Sql Qt6::Qml Qt6::Quick Qt6::QuickControls2
+    )
+    target_compile_features(goldbar_test_price_service PRIVATE cxx_std_17)
+    if(MSVC)
+        target_compile_options(goldbar_test_price_service PRIVATE /utf-8 /FS)
+    endif()
+    add_test(NAME goldbar_test_price_service COMMAND goldbar_test_price_service)
 endif()
 
 message(STATUS "Project: ${PROJECT_NAME} v${PROJECT_VERSION} (UI+GoldSdk)")

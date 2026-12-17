@@ -1,6 +1,8 @@
 #ifndef QMLBRIDGE_H
 #define QMLBRIDGE_H
 
+#include "PriceService.h"
+#include "goldsdk/forecast.hpp"
 #include <QObject>
 #include <QVariantList>
 #include <QVariantMap>
@@ -8,13 +10,16 @@
 #include <QDateTime>
 #include <QSystemTrayIcon>
 #include <QPointer>
+#include <QHash>
 
 class PriceService;
 class ChartWindow;
 class SettingsDialog;
 class QQuickWindow;
+class QQmlApplicationEngine;
 class QNetworkAccessManager;
 class QNetworkReply;
+class QTimer;
 
 class QmlBridge : public QObject {
     Q_OBJECT
@@ -60,6 +65,7 @@ class QmlBridge : public QObject {
     Q_PROPERTY(bool hasPosition READ hasPosition NOTIFY pnlChanged)
     Q_PROPERTY(QString pnlText READ pnlText NOTIFY pnlChanged)
     Q_PROPERTY(QString pnlColor READ pnlColor NOTIFY pnlChanged)
+    Q_PROPERTY(QString pnlTooltip READ pnlTooltip NOTIFY pnlChanged)
 
     // Trend & Decision Engine
     Q_PROPERTY(QString decisionText READ decisionText NOTIFY decisionChanged)
@@ -95,13 +101,15 @@ public:
     ~QmlBridge() override;
 
     void setupTray();
-    void setPriceBarWindow(QQuickWindow *w) { m_priceBarWindow = w; }
-    void setSentimentWindow(QQuickWindow *w) { m_sentimentWindow = w; }
-    void setSettingsWindow(QQuickWindow *w) { m_settingsWindow = w; }
-    void setAgentWindow(QQuickWindow *w) { m_agentWindow = w; }
-    void setAgentCardWindow(QQuickWindow *w) { m_agentCardWindow = w; }
-    void setAgentChatWindow(QQuickWindow *w) { m_agentChatWindow = w; }
-    void setSimulatedTradesWindow(QQuickWindow *w) { m_simulatedTradesWindow = w; }
+    void setQmlEngine(QQmlApplicationEngine *engine) { m_qmlEngine = engine; }
+    void setPriceBarWindow(QQuickWindow *w);
+    void setSentimentWindow(QQuickWindow *w);
+    void setSettingsWindow(QQuickWindow *w);
+    void setAgentWindow(QQuickWindow *w);
+    void setAgentCardWindow(QQuickWindow *w);
+    void setAgentChatWindow(QQuickWindow *w);
+    void setSimulatedTradesWindow(QQuickWindow *w);
+    Q_INVOKABLE QVariantMap takePendingAgentNotification();
 
     // Getters
     double price() const { return m_price; }
@@ -125,6 +133,7 @@ public:
     bool hasPosition() const { return m_hasPosition; }
     QString pnlText() const { return m_pnlText; }
     QString pnlColor() const { return m_pnlColor; }
+    QString pnlTooltip() const { return m_pnlTooltip; }
 
     QString decisionText() const { return m_decisionText; }
     QString decisionColor() const { return m_decisionColor; }
@@ -195,12 +204,14 @@ public slots:
 
     Q_INVOKABLE QVariantMap getAllSettings() const;
     Q_INVOKABLE void saveAllSettings(const QVariantMap &settings);
+    Q_INVOKABLE double effectiveFeeRate(const QString &source = QString()) const;
     Q_INVOKABLE QVariantMap get10DayAmplitude();
     Q_INVOKABLE QString getEventCalendarSummary() const;
     Q_INVOKABLE QString selectDatabaseDir();
     Q_INVOKABLE void openLogDir();
     Q_INVOKABLE void checkUpdate();
-    Q_INVOKABLE void fetchModelList(const QString &provider, const QString &apiKey);
+    Q_INVOKABLE QVariantList aiProviderOptions() const;
+    Q_INVOKABLE void fetchModelList(const QString &provider, const QString &apiKey, const QString &customEndpoint = QString());
     Q_INVOKABLE void testAiConnection(const QString &provider, const QString &apiKey, const QString &model, const QString &customEndpoint = QString());
     Q_INVOKABLE void showDailyReportDialog();
     Q_INVOKABLE void markDcaExecutedToday();
@@ -218,6 +229,10 @@ public slots:
     Q_INVOKABLE void runAgentTaskNow(const QString &taskId);
     Q_INVOKABLE void advanceCurriculumDay(const QString &taskId);
     Q_INVOKABLE void setCurriculumDay(const QString &taskId, int day);
+    Q_INVOKABLE QVariantList getCurriculumCourses(const QString &language = QString()) const;
+    Q_INVOKABLE QVariantMap getCurriculumCourseMeta(const QString &courseOrAgentId) const;
+    Q_INVOKABLE QString resolveCurriculumCourseId(const QString &courseOrAgentId) const;
+    Q_INVOKABLE bool setCurriculumTaskCourse(const QString &taskId, const QString &courseId, bool resetToDayOne = true);
     Q_INVOKABLE QVariantMap getCurriculumTopic(int day) const;
     Q_INVOKABLE QVariantMap getCurriculumTopicForAgent(const QString &agentId, int day) const;
     Q_INVOKABLE int getCurriculumTotalDaysForAgent(const QString &agentId) const;
@@ -266,7 +281,8 @@ public slots:
     Q_INVOKABLE QString defaultAiProvider() const;
     Q_INVOKABLE QString defaultAiApiKey() const;
     Q_INVOKABLE QString defaultAiModel() const;
-    Q_INVOKABLE void saveAiSettings(const QString &provider, const QString &apiKey, const QString &model);
+    Q_INVOKABLE QString defaultAiEndpoint() const;
+    Q_INVOKABLE void saveAiSettings(const QString &provider, const QString &apiKey, const QString &model, const QString &customEndpoint = QString());
 
     bool autoSimulateTrading() const;
     void setAutoSimulateTrading(bool on);
@@ -307,6 +323,7 @@ signals:
     void requestCloseSimulatedTrades();
     void agentNotificationTriggered(const QVariantMap &notificationData);
     void agentTasksUpdated();
+    void curriculumsUpdated();
     void discoveredProjectsUpdated();
     void agentExecutionLogsUpdated();
     void requestOpenAgentTab(int tabIndex, const QString &agentId);
@@ -318,6 +335,7 @@ signals:
     void modelsLoaded(const QVariantList &models);
     void modelsLoadFailed(const QString &error);
     void aiConnectionTested(bool success, const QString &message, int latencyMs);
+    void aiSettingsChanged();
     void requestOpenNoteInAgentWindow(const QString &fileName);
     void requestOpenAgentChatWindow(const QString &initialPrompt, const QString &contextTopic);
     void aiAnswerStarted(const QString &question);
@@ -362,18 +380,33 @@ private:
     double computePercentile(double price) const;
     QString buildDailyReportText() const;
     void ensureSecondaryNam();
+    void startSecondaryCandidate(const QString &sec, int candidateIdx, bool forceDirectFallback = false);
+    QQuickWindow *ensureLazyWindow(QPointer<QQuickWindow> &slot,
+                                   const QString &qmlResourceUrl,
+                                   const QString &slotKey,
+                                   bool destroyOnHide,
+                                   int hideCleanupMs);
+    void attachWindowCleanup(QQuickWindow *win,
+                             QPointer<QQuickWindow> *slotPtr,
+                             const QString &slotKey,
+                             bool destroyOnHide,
+                             int hideCleanupMs);
+    void cancelWindowCleanup(const QString &slotKey);
 
     PriceService *m_priceService = nullptr;
-    ChartWindow *m_chartWindow = nullptr;
+    QQmlApplicationEngine *m_qmlEngine = nullptr;
+    QPointer<ChartWindow> m_chartWindow;
     SettingsDialog *m_settingsDialog = nullptr;
     QSystemTrayIcon *m_tray = nullptr;
-    QQuickWindow *m_priceBarWindow = nullptr;
-    QQuickWindow *m_sentimentWindow = nullptr;
-    QQuickWindow *m_settingsWindow = nullptr;
-    QQuickWindow *m_agentWindow = nullptr;
-    QQuickWindow *m_agentCardWindow = nullptr;
-    QQuickWindow *m_agentChatWindow = nullptr;
-    QQuickWindow *m_simulatedTradesWindow = nullptr;
+    QPointer<QQuickWindow> m_priceBarWindow;
+    QPointer<QQuickWindow> m_sentimentWindow;
+    QPointer<QQuickWindow> m_settingsWindow;
+    QPointer<QQuickWindow> m_agentWindow;
+    QPointer<QQuickWindow> m_agentCardWindow;
+    QPointer<QQuickWindow> m_agentChatWindow;
+    QPointer<QQuickWindow> m_simulatedTradesWindow;
+    QHash<QString, QTimer*> m_windowCleanupTimers;
+    QVariantMap m_pendingAgentNotification;
     qint64 m_lastAutoTradeMs = 0;
     double m_lastAutoTradePrice = 0.0;
     QString m_lastAutoTradeDecisionTag;
@@ -382,6 +415,7 @@ private:
     int m_consecutiveBuyTicks = 0;
     QNetworkAccessManager *m_modelsNam = nullptr;
     QPointer<QNetworkReply> m_modelsReply;
+    QPointer<QNetworkReply> m_testReply;
 
     double m_price = 0.0;
     double m_priceChange = 0.0;
@@ -408,8 +442,23 @@ private:
     QNetworkAccessManager *m_secondaryNam = nullptr;
     QPointer<QNetworkReply> m_secondaryReply;
     qint64 m_secondaryRequestStartMs = 0;
+    int m_secondaryActiveTimeoutMs = 3500;
+    int m_secondaryCandidateIdx = 0;
+    bool m_secondaryDirectRetry = false;
+    QString m_secondaryLastType;
+    QVector<PriceFetchCandidate> m_secondaryCandidates;
+    PriceSourceCooldown m_secondaryCooldown;
     double m_secondaryPrice = 0.0;
     QString m_secondaryPriceText;
+
+    // 决策引擎历史库上下文缓存（避免每 2 秒全表扫描 SQLite）
+    goldsdk::ForecastContext m_cachedDecisionCtx;
+    QString m_cachedDecisionCtxSrc;
+    QDate m_cachedDecisionCtxDate;
+    qint64 m_cachedDecisionCtxMs = 0;
+    double m_cachedDecisionAtr10 = 0.0;
+    QString m_cachedAtrSrc;
+    qint64 m_cachedAtrMs = 0;
 
     // 价格预警指示与定时巡检
     int m_alertKind = 0; // 0=None, 1=High, 2=Low
@@ -429,6 +478,7 @@ private:
     bool m_hasPosition = false;
     QString m_pnlText;
     QString m_pnlColor = QStringLiteral("#2ecc71");
+    QString m_pnlTooltip;
 
     // 决策引擎
     QString m_decisionText;

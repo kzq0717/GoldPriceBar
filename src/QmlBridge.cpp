@@ -36,6 +36,9 @@
 #include <QJsonArray>
 #include <QElapsedTimer>
 #include <QQuickWindow>
+#include <QQmlApplicationEngine>
+#include <QQmlComponent>
+#include <QQmlEngine>
 
 QmlBridge::QmlBridge(PriceService *priceService, QObject *parent)
     : QObject(parent), m_priceService(priceService), m_appStartTimeMs(QDateTime::currentMSecsSinceEpoch())
@@ -107,9 +110,22 @@ QmlBridge::QmlBridge(PriceService *priceService, QObject *parent)
 
     // 初始化自动化 Agent 引擎
     AgentService::instance().init();
+    connect(this, &QmlBridge::agentNotificationTriggered, this, [this](const QVariantMap &notification) {
+        if (!m_agentCardWindow) {
+            m_pendingAgentNotification = notification;
+            openAgentCardWindow();
+        } else {
+            openAgentCardWindow();
+        }
+    });
     connect(&AgentService::instance(), &AgentService::agentTriggered, this, [this](const QVariantMap &notification) {
-        emit agentNotificationTriggered(notification);
-        openAgentCardWindow();
+        if (!m_agentCardWindow) {
+            m_pendingAgentNotification = notification;
+            openAgentCardWindow();
+        } else {
+            openAgentCardWindow();
+            emit agentNotificationTriggered(notification);
+        }
         if (m_tray && m_tray->isVisible()) {
             m_tray->showMessage(notification.value("title").toString(),
                                 notification.value("summary").toString(),
@@ -117,6 +133,7 @@ QmlBridge::QmlBridge(PriceService *priceService, QObject *parent)
         }
     });
     connect(&AgentService::instance(), &AgentService::tasksUpdated, this, &QmlBridge::agentTasksUpdated);
+    connect(&AgentService::instance(), &AgentService::curriculumsUpdated, this, &QmlBridge::curriculumsUpdated);
     connect(&AgentService::instance(), &AgentService::discoveredProjectsUpdated, this, &QmlBridge::discoveredProjectsUpdated);
     connect(&AgentService::instance(), &AgentService::executionLogsUpdated, this, &QmlBridge::agentExecutionLogsUpdated);
     connect(&AgentService::instance(), &AgentService::publishRecordsUpdated, this, &QmlBridge::publishRecordsUpdated);
@@ -146,8 +163,9 @@ QmlBridge::~QmlBridge() {
         }
     }
     if (m_chartWindow) {
-        delete m_chartWindow;
-        m_chartWindow = nullptr;
+        ChartWindow *cw = m_chartWindow.data();
+        m_chartWindow.clear();
+        delete cw;
     }
     if (m_settingsDialog) {
         delete m_settingsDialog;
@@ -333,6 +351,155 @@ void QmlBridge::setSentimentEnabled(bool on) {
     }
 }
 
+void QmlBridge::cancelWindowCleanup(const QString &slotKey) {
+    if (QTimer *t = m_windowCleanupTimers.value(slotKey, nullptr)) {
+        t->stop();
+    }
+}
+
+void QmlBridge::attachWindowCleanup(QQuickWindow *win,
+                                      QPointer<QQuickWindow> *slotPtr,
+                                      const QString &slotKey,
+                                      bool destroyOnHide,
+                                      int hideCleanupMs) {
+    if (!win)
+        return;
+    win->setPersistentGraphics(false);
+    win->setPersistentSceneGraph(false);
+    if (hideCleanupMs <= 0)
+        return;
+
+    QTimer *timer = m_windowCleanupTimers.value(slotKey, nullptr);
+    if (!timer) {
+        timer = new QTimer(this);
+        timer->setSingleShot(true);
+        m_windowCleanupTimers.insert(slotKey, timer);
+    }
+    timer->disconnect(this);
+    QPointer<QQuickWindow> winGuard(win);
+    connect(timer, &QTimer::timeout, this, [this, winGuard, slotPtr, slotKey, destroyOnHide]() {
+        QQuickWindow *w = winGuard.data();
+        if (!w || w->isVisible())
+            return;
+        w->releaseResources();
+        if (destroyOnHide) {
+            if (slotKey == QLatin1String("agentWindow") && w->property("isEditing").toBool()) {
+                if (m_qmlEngine)
+                    m_qmlEngine->collectGarbage();
+                return;
+            }
+            if (slotPtr && slotPtr->data() == w) {
+                slotPtr->clear();
+            }
+            QObject::disconnect(w, nullptr, this, nullptr);
+            w->deleteLater();
+        }
+        if (m_qmlEngine) {
+            m_qmlEngine->collectGarbage();
+            if (destroyOnHide)
+                m_qmlEngine->trimComponentCache();
+        }
+        Logger::info(QStringLiteral("Released %1 resources (%2)")
+                         .arg(slotKey, destroyOnHide ? QStringLiteral("destroyed") : QStringLiteral("gpu-trimmed")));
+    });
+
+    connect(win, &QWindow::visibleChanged, this, [this, winGuard, timer, hideCleanupMs](bool vis) {
+        QQuickWindow *w = winGuard.data();
+        if (!w)
+            return;
+        if (vis) {
+            timer->stop();
+        } else {
+            timer->start(hideCleanupMs);
+        }
+    });
+}
+
+QQuickWindow *QmlBridge::ensureLazyWindow(QPointer<QQuickWindow> &slot,
+                                          const QString &qmlResourceUrl,
+                                          const QString &slotKey,
+                                          bool destroyOnHide,
+                                          int hideCleanupMs) {
+    cancelWindowCleanup(slotKey);
+    if (slot)
+        return slot.data();
+    if (!m_qmlEngine) {
+        Logger::warn(QStringLiteral("Cannot lazy-load %1: QML engine not set").arg(qmlResourceUrl));
+        return nullptr;
+    }
+
+    QElapsedTimer t;
+    t.start();
+    QQmlComponent comp(m_qmlEngine, QUrl(qmlResourceUrl));
+    if (comp.isError()) {
+        for (const auto &err : comp.errors()) {
+            Logger::error(QStringLiteral("QML lazy compile error (%1): %2").arg(qmlResourceUrl, err.toString()));
+        }
+        return nullptr;
+    }
+    QObject *obj = comp.create(m_qmlEngine->rootContext());
+    if (!obj) {
+        Logger::error(QStringLiteral("QML lazy instantiate failed (%1): %2").arg(qmlResourceUrl, comp.errorString()));
+        return nullptr;
+    }
+    auto *win = qobject_cast<QQuickWindow*>(obj);
+    if (!win) {
+        Logger::error(QStringLiteral("QML root object is not QQuickWindow: %1").arg(qmlResourceUrl));
+        obj->deleteLater();
+        return nullptr;
+    }
+    QQmlEngine::setObjectOwnership(win, QQmlEngine::CppOwnership);
+    win->setParent(nullptr);
+    slot = win;
+    attachWindowCleanup(win, &slot, slotKey, destroyOnHide, hideCleanupMs);
+    Logger::info(QStringLiteral("Lazy-loaded %1 in %2 ms").arg(qmlResourceUrl).arg(t.elapsed()));
+    return win;
+}
+
+void QmlBridge::setPriceBarWindow(QQuickWindow *w) {
+    m_priceBarWindow = w;
+    if (w) {
+        w->setPersistentGraphics(false);
+        w->setPersistentSceneGraph(false);
+    }
+}
+
+void QmlBridge::setSentimentWindow(QQuickWindow *w) {
+    m_sentimentWindow = w;
+    attachWindowCleanup(w, &m_sentimentWindow, QStringLiteral("sentimentWindow"), true, 2000);
+}
+
+void QmlBridge::setSettingsWindow(QQuickWindow *w) {
+    m_settingsWindow = w;
+    attachWindowCleanup(w, &m_settingsWindow, QStringLiteral("settingsWindow"), true, 2000);
+}
+
+void QmlBridge::setAgentWindow(QQuickWindow *w) {
+    m_agentWindow = w;
+    attachWindowCleanup(w, &m_agentWindow, QStringLiteral("agentWindow"), true, 15000);
+}
+
+void QmlBridge::setAgentCardWindow(QQuickWindow *w) {
+    m_agentCardWindow = w;
+    attachWindowCleanup(w, &m_agentCardWindow, QStringLiteral("agentCardWindow"), true, 2000);
+}
+
+void QmlBridge::setAgentChatWindow(QQuickWindow *w) {
+    m_agentChatWindow = w;
+    attachWindowCleanup(w, &m_agentChatWindow, QStringLiteral("agentChatWindow"), false, 1500);
+}
+
+void QmlBridge::setSimulatedTradesWindow(QQuickWindow *w) {
+    m_simulatedTradesWindow = w;
+    attachWindowCleanup(w, &m_simulatedTradesWindow, QStringLiteral("simulatedTradesWindow"), true, 2000);
+}
+
+QVariantMap QmlBridge::takePendingAgentNotification() {
+    QVariantMap out = m_pendingAgentNotification;
+    m_pendingAgentNotification.clear();
+    return out;
+}
+
 void QmlBridge::refreshPrice() {
     if (m_priceService) {
         m_statusText = tr("正在刷新...");
@@ -340,11 +507,18 @@ void QmlBridge::refreshPrice() {
         emit priceChanged();
         m_priceService->forceRefresh();
     }
-    if (AppSettings::instance().showSecondaryPrice()) {
+    if (AppSettings::instance().showSecondaryPrice() || (m_chartWindow && m_chartWindow->isVisible())) {
         if (m_secondaryReply) {
-            m_secondaryReply->abort();
+            QNetworkReply *old = m_secondaryReply.data();
             m_secondaryReply.clear();
+            m_secondaryRequestStartMs = 0;
+            if (old) {
+                QObject::disconnect(old, nullptr, this, nullptr);
+                old->abort();
+                old->deleteLater();
+            }
         }
+        m_secondaryCooldown.reset();
         onSecondaryTimer();
     }
 }
@@ -358,11 +532,14 @@ void QmlBridge::refreshSentiment() {
 
 void QmlBridge::openSentimentWindow() {
     Logger::info(QStringLiteral("QmlBridge::openSentimentWindow called"));
-    if (m_sentimentWindow) {
-        m_sentimentWindow->setVisible(true);
-        m_sentimentWindow->show();
-        m_sentimentWindow->raise();
-        m_sentimentWindow->requestActivate();
+    QQuickWindow *win = ensureLazyWindow(
+        m_sentimentWindow, QStringLiteral("qrc:/qml/SentimentWindow.qml"),
+        QStringLiteral("sentimentWindow"), true, 2000);
+    if (win) {
+        win->setVisible(true);
+        win->show();
+        win->raise();
+        win->requestActivate();
     }
     emit requestShowSentiment();
     if (m_sentimentItems.isEmpty() && !m_sentimentLoading) {
@@ -389,11 +566,14 @@ void QmlBridge::toggleSentimentWindow() {
 
 void QmlBridge::openSettingsWindow() {
     Logger::info(QStringLiteral("QmlBridge::openSettingsWindow called (QML SettingsWindow)"));
-    if (m_settingsWindow) {
-        m_settingsWindow->setVisible(true);
-        m_settingsWindow->show();
-        m_settingsWindow->raise();
-        m_settingsWindow->requestActivate();
+    QQuickWindow *win = ensureLazyWindow(
+        m_settingsWindow, QStringLiteral("qrc:/qml/SettingsWindow.qml"),
+        QStringLiteral("settingsWindow"), true, 2000);
+    if (win) {
+        win->setVisible(true);
+        win->show();
+        win->raise();
+        win->requestActivate();
     }
     emit requestShowSettings();
 }
@@ -428,16 +608,23 @@ void QmlBridge::onSettingsDialogAccepted() {
     if (settings.sentimentEnabled()) {
         openSentimentWindow();
     }
+    if (m_price > 0.0) {
+        updatePnL(m_price);
+    }
     emit priceChanged();
+    emit aiSettingsChanged();
     emit settingsChanged();
+    if (settings.forecastOnline()) {
+        ForecastService::instance().requestForecast(QString(), true);
+    }
 }
 
 void QmlBridge::openChartWindow() {
     if (!m_chartWindow) {
         m_chartWindow = new ChartWindow(nullptr);
-        m_chartWindow->setAttribute(Qt::WA_DeleteOnClose, false);
+        m_chartWindow->setAttribute(Qt::WA_DeleteOnClose, true);
         if (m_priceService) {
-            connect(m_priceService, &PriceService::priceUpdated, m_chartWindow, &ChartWindow::onNewPrice,
+            connect(m_priceService, &PriceService::priceUpdated, m_chartWindow.data(), &ChartWindow::onNewPrice,
                     Qt::QueuedConnection);
         }
     }
@@ -460,7 +647,7 @@ void QmlBridge::openChartWindow() {
 void QmlBridge::closeChartWindow() {
     Logger::info(QStringLiteral("QmlBridge::closeChartWindow called"));
     if (m_chartWindow) {
-        m_chartWindow->hide();
+        m_chartWindow->close();
     }
 }
 
@@ -512,6 +699,12 @@ QString QmlBridge::dataSource() const {
 void QmlBridge::setDataSource(const QString &src) {
     AppSettings::instance().setDataSource(src);
     m_sourceName = PriceService::canonicalSourceName(src);
+    m_secondaryCooldown.reset();
+    m_cachedDecisionCtxSrc.clear();
+    m_cachedAtrSrc.clear();
+    if (m_price > 0.0) {
+        updatePnL(m_price);
+    }
     emit priceChanged();
     if (m_priceService) {
         m_priceService->forceRefresh();
@@ -622,10 +815,12 @@ QVariantMap QmlBridge::getAllSettings() const {
     m["llmProvider"] = s.llmProvider();
     m["xaiApiKey"] = s.xaiApiKey();
     m["xaiModel"] = s.xaiModel();
+    m["customEndpoint"] = s.llmCustomEndpoint();
 
     // 持仓与报告
     m["positionGrams"] = s.positionGrams();
     m["positionCost"] = s.positionCost();
+    m["feeRate"] = s.feeRate();
     m["autoSimulateTrading"] = s.autoSimulateTrading();
     m["simulateTradeBatchGrams"] = s.simulateTradeBatchGrams();
     m["dailyReportEnabled"] = s.dailyReportEnabled();
@@ -648,6 +843,11 @@ QVariantMap QmlBridge::getAllSettings() const {
 void QmlBridge::saveAllSettings(const QVariantMap &m) {
     auto &s = AppSettings::instance();
     const QString oldDbDir = s.databaseDir();
+    const bool oldForecastOnline = s.forecastOnline();
+    const QString oldProvider = s.llmProvider();
+    const QString oldApiKey = s.xaiApiKey();
+    const QString oldModel = s.xaiModel();
+    const QString oldEndpoint = s.llmCustomEndpoint();
 
     if (m.contains("refreshIntervalSec")) s.setRefreshIntervalMs(m.value("refreshIntervalSec").toInt() * 1000);
     if (m.contains("dataSource")) s.setDataSource(m.value("dataSource").toString());
@@ -683,6 +883,7 @@ void QmlBridge::saveAllSettings(const QVariantMap &m) {
     if (m.contains("llmProvider")) s.setLlmProvider(m.value("llmProvider").toString());
     if (m.contains("xaiApiKey")) s.setXaiApiKey(m.value("xaiApiKey").toString().trimmed());
     if (m.contains("xaiModel")) s.setXaiModel(m.value("xaiModel").toString().trimmed());
+    if (m.contains("customEndpoint")) s.setLlmCustomEndpoint(m.value("customEndpoint").toString().trimmed());
 
     if (m.contains("positionGrams")) s.setPositionGrams(m.value("positionGrams").toDouble());
     if (m.contains("positionCost")) s.setPositionCost(m.value("positionCost").toDouble());
@@ -740,8 +941,22 @@ void QmlBridge::saveAllSettings(const QVariantMap &m) {
         updatePnL(m_price);
     }
 
+    const bool aiChanged = (oldForecastOnline != s.forecastOnline()) ||
+                           (oldProvider != s.llmProvider()) ||
+                           (oldApiKey != s.xaiApiKey()) ||
+                           (oldModel != s.xaiModel()) ||
+                           (oldEndpoint != s.llmCustomEndpoint());
+
     emit priceChanged();
+    if (aiChanged) {
+        emit aiSettingsChanged();
+        ForecastService::instance().requestForecast(QString(), true);
+    }
     emit settingsChanged();
+}
+
+double QmlBridge::effectiveFeeRate(const QString &source) const {
+    return AppSettings::instance().effectiveSellFeeRate(source);
 }
 
 QVariantMap QmlBridge::get10DayAmplitude() {
@@ -814,7 +1029,11 @@ void QmlBridge::checkUpdate() {
     checker->check(nullptr, false);
 }
 
-void QmlBridge::fetchModelList(const QString &provider, const QString &apiKey) {
+QVariantList QmlBridge::aiProviderOptions() const {
+    return AgentAiService::providerOptions();
+}
+
+void QmlBridge::fetchModelList(const QString &provider, const QString &apiKey, const QString &customEndpoint) {
     if (!m_modelsNam) {
         m_modelsNam = new QNetworkAccessManager(this);
     }
@@ -832,118 +1051,72 @@ void QmlBridge::fetchModelList(const QString &provider, const QString &apiKey) {
             old->deleteLater();
         }
     }
+
+    const QString prov = AgentAiService::normalizeProvider(provider);
+    const QUrl url = AgentAiService::resolveModelsEndpointUrl(prov, key, customEndpoint);
+    if (!url.isValid() || url.isEmpty()) {
+        const QStringList fallbacks = AgentAiService::defaultModelsForProvider(prov);
+        QVariantList vl;
+        for (const QString &m : fallbacks) vl.append(m);
+        emit modelsLoaded(vl);
+        emit modelsLoadFailed(tr("请先填写有效的 OpenAI 兼容端点 URL（如 https://integrate.api.nvidia.com/v1/chat/completions）"));
+        return;
+    }
+
     QNetworkRequest req;
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setTransferTimeout(20000);
-    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("GoldPriceBarLite/1.3.10"));
-
-    const QString provLow = provider.trimmed().toLower();
-    if (provLow == QStringLiteral("gemini")) {
-        const QUrl url(QStringLiteral("https://generativelanguage.googleapis.com/v1beta/models?key=%1&pageSize=100")
-                           .arg(QString::fromUtf8(QUrl::toPercentEncoding(key))));
-        req.setUrl(url);
-    } else if (provLow == QStringLiteral("deepseek")) {
-        req.setUrl(QUrl(QStringLiteral("https://api.deepseek.com/models")));
-        req.setRawHeader("Authorization", QByteArray("Bearer ") + key.toUtf8());
-        req.setRawHeader("Accept", "application/json");
-    } else if (provLow == QStringLiteral("glm") || provLow == QStringLiteral("zhipu")) {
-        req.setUrl(QUrl(QStringLiteral("https://open.bigmodel.cn/api/paas/v4/models")));
-        req.setRawHeader("Authorization", QByteArray("Bearer ") + key.toUtf8());
-        req.setRawHeader("Accept", "application/json");
-    } else if (provLow == QStringLiteral("qwen")) {
-        req.setUrl(QUrl(QStringLiteral("https://dashscope.aliyuncs.com/compatible-mode/v1/models")));
-        req.setRawHeader("Authorization", QByteArray("Bearer ") + key.toUtf8());
-        req.setRawHeader("Accept", "application/json");
-    } else if (provLow == QStringLiteral("moonshot")) {
-        req.setUrl(QUrl(QStringLiteral("https://api.moonshot.cn/v1/models")));
-        req.setRawHeader("Authorization", QByteArray("Bearer ") + key.toUtf8());
-        req.setRawHeader("Accept", "application/json");
-    } else if (provLow == QStringLiteral("openai")) {
-        req.setUrl(QUrl(QStringLiteral("https://api.openai.com/v1/models")));
-        req.setRawHeader("Authorization", QByteArray("Bearer ") + key.toUtf8());
-        req.setRawHeader("Accept", "application/json");
-    } else {
-        req.setUrl(QUrl(QStringLiteral("https://api.x.ai/v1/models")));
+    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("GoldPriceBarLite/1.4.0"));
+    req.setUrl(url);
+    if (prov != QStringLiteral("gemini")) {
         req.setRawHeader("Authorization", QByteArray("Bearer ") + key.toUtf8());
         req.setRawHeader("Accept", "application/json");
     }
+
     m_modelsReply = m_modelsNam->get(req);
-    connect(m_modelsReply, &QNetworkReply::finished, this, [this, provider]() {
+    connect(m_modelsReply, &QNetworkReply::finished, this, [this, prov]() {
         QNetworkReply *reply = m_modelsReply.data();
         m_modelsReply.clear();
         if (!reply) return;
         const auto err = reply->error();
         const QString errStr = reply->errorString();
-        const QByteArray raw = reply->readAll();
+        const int statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray raw = reply->isOpen() ? reply->readAll() : QByteArray();
         reply->deleteLater();
 
-        auto getFallbackModels = [](const QString &p) -> QStringList {
-            QString pl = p.trimmed().toLower();
-            if (pl == QStringLiteral("zhipu")) pl = QStringLiteral("glm");
-            if (pl == QStringLiteral("deepseek")) return {QStringLiteral("deepseek-chat"), QStringLiteral("deepseek-reasoner")};
-            if (pl == QStringLiteral("glm")) return {QStringLiteral("glm-4-plus"), QStringLiteral("glm-4-flash"), QStringLiteral("glm-4-long"), QStringLiteral("glm-4v-plus"), QStringLiteral("glm-3-turbo")};
-            if (pl == QStringLiteral("qwen")) return {QStringLiteral("qwen-max"), QStringLiteral("qwen-plus"), QStringLiteral("qwen-turbo"), QStringLiteral("qwen-long")};
-            if (pl == QStringLiteral("moonshot")) return {QStringLiteral("moonshot-v1-8k"), QStringLiteral("moonshot-v1-32k"), QStringLiteral("moonshot-v1-128k")};
-            if (pl == QStringLiteral("gemini")) return {QStringLiteral("gemini-flash-latest"), QStringLiteral("gemini-2.5-flash-lite"), QStringLiteral("gemini-2.0-flash"), QStringLiteral("gemini-pro-latest"), QStringLiteral("gemini-1.5-flash")};
-            if (pl == QStringLiteral("openai")) return {QStringLiteral("gpt-4o"), QStringLiteral("gpt-4o-mini"), QStringLiteral("o1"), QStringLiteral("o1-mini"), QStringLiteral("gpt-4-turbo")};
-            if (pl == QStringLiteral("xai")) return {QStringLiteral("grok-2-latest"), QStringLiteral("grok-2"), QStringLiteral("grok-beta"), QStringLiteral("grok-vision-beta")};
-            return {QStringLiteral("deepseek-chat"), QStringLiteral("glm-4-flash"), QStringLiteral("gpt-4o-mini")};
-        };
-
-        if (err != QNetworkReply::NoError) {
-            QStringList fallbacks = getFallbackModels(provider);
+        auto emitFallback = [this, &prov]() {
+            const QStringList fallbacks = AgentAiService::defaultModelsForProvider(prov);
             QVariantList vl;
             for (const QString &m : fallbacks) vl.append(m);
             emit modelsLoaded(vl);
+        };
+
+        if (err != QNetworkReply::NoError) {
+            emitFallback();
 
             QString friendlyErr;
             if (err == QNetworkReply::ProxyConnectionRefusedError || errStr.contains(QStringLiteral("Proxy"), Qt::CaseInsensitive)) {
                 friendlyErr = tr("无法连接本地代理 (%1:%2)！请检查代理客户端是否已开启。已载入内置备选模型。").arg(AppSettings::instance().proxyHost(), QString::number(AppSettings::instance().proxyPort()));
-            } else if (errStr.contains(QStringLiteral("401"))) {
+            } else if (err == QNetworkReply::OperationCanceledError || err == QNetworkReply::TimeoutError) {
+                friendlyErr = tr("拉取模型超时 (20s)！已载入 %1 预设模型，可直接手输模型名并测试连通性。").arg(prov.toUpper());
+            } else if (statusCode == 401 || errStr.contains(QStringLiteral("401"))) {
                 friendlyErr = tr("API Key 鉴权失败 (HTTP 401)！请核对服务商与 Key 是否匹配。已载入内置备选模型。");
             } else {
-                friendlyErr = tr("在线拉取失败：%1（已载入 %2 官方预设模型，可点击「测试连通性」排查）").arg(errStr.isEmpty() ? tr("网络异常") : errStr, provider.toUpper());
+                friendlyErr = tr("在线拉取失败：%1（已载入 %2 预设模型，也可直接手动输入模型名并测试连通性）").arg(errStr.isEmpty() ? tr("网络异常") : errStr, prov.toUpper());
             }
             emit modelsLoadFailed(friendlyErr);
             return;
         }
-        QJsonParseError pe{};
-        const QJsonDocument doc = QJsonDocument::fromJson(raw, &pe);
-        if (pe.error != QJsonParseError::NoError) {
-            emit modelsLoadFailed(tr("解析模型数据失败 (JSON 无效)"));
+
+        QStringList models;
+        QString parseErr;
+        if (!AgentAiService::parseModelListResponse(prov, raw, models, parseErr)) {
+            emit modelsLoadFailed(parseErr);
             return;
         }
-        QStringList models;
-        if (provider == QStringLiteral("gemini")) {
-            const QJsonArray arr = doc.object().value(QStringLiteral("models")).toArray();
-            for (const QJsonValue &v : arr) {
-                const QJsonObject o = v.toObject();
-                const QJsonArray methods = o.value(QStringLiteral("supportedGenerationMethods")).toArray();
-                bool canGen = false;
-                for (const QJsonValue &m : methods) {
-                    if (m.toString() == QStringLiteral("generateContent")) { canGen = true; break; }
-                }
-                if (!canGen) continue;
-                QString name = o.value(QStringLiteral("name")).toString();
-                if (name.startsWith(QStringLiteral("models/"))) name = name.mid(7);
-                if (!name.isEmpty()) models.append(name);
-            }
-        } else {
-            QJsonArray arr = doc.object().value(QStringLiteral("data")).toArray();
-            if (arr.isEmpty() && doc.isArray()) arr = doc.array();
-            for (const QJsonValue &v : arr) {
-                const QString id = v.toObject().value(QStringLiteral("id")).toString();
-                if (!id.isEmpty()) models.append(id);
-            }
-        }
-        models.removeDuplicates();
-        models.sort();
         if (models.isEmpty()) {
-            QStringList fallbacks = getFallbackModels(provider);
-            QVariantList vl;
-            for (const QString &m : fallbacks) vl.append(m);
-            emit modelsLoaded(vl);
-            emit modelsLoadFailed(tr("接口未返回可用模型列表，已载入 %1 官方推荐模型").arg(provider.toUpper()));
+            emitFallback();
+            emit modelsLoadFailed(tr("接口未返回可用模型列表，已载入 %1 预设模型（也可手动输入模型名）").arg(prov.toUpper()));
             return;
         }
         QVariantList vl;
@@ -961,31 +1134,35 @@ void QmlBridge::testAiConnection(const QString &provider, const QString &apiKey,
         emit aiConnectionTested(false, tr("请先填写 API Key"), 0);
         return;
     }
-    const QString provLow = provider.trimmed().toLower();
-    QString mdl = model.trimmed();
-    if (mdl.isEmpty()) {
-        if (provLow == QStringLiteral("gemini")) mdl = QStringLiteral("gemini-flash-latest");
-        else if (provLow == QStringLiteral("deepseek")) mdl = QStringLiteral("deepseek-chat");
-        else if (provLow == QStringLiteral("glm") || provLow == QStringLiteral("zhipu")) mdl = QStringLiteral("glm-4-flash");
-        else if (provLow == QStringLiteral("qwen")) mdl = QStringLiteral("qwen-plus");
-        else if (provLow == QStringLiteral("moonshot")) mdl = QStringLiteral("moonshot-v1-8k");
-        else if (provLow == QStringLiteral("openai")) mdl = QStringLiteral("gpt-4o-mini");
-        else mdl = QStringLiteral("grok-2-latest");
+
+    if (m_testReply) {
+        QNetworkReply *old = m_testReply.data();
+        m_testReply.clear();
+        if (old) {
+            QObject::disconnect(old, nullptr, nullptr, nullptr);
+            old->abort();
+            old->deleteLater();
+        }
     }
 
+    const QString prov = AgentAiService::normalizeProvider(provider);
+    const QString mdl = AgentAiService::resolveModelForProvider(prov, model);
+    const QUrl url = AgentAiService::resolveEndpointUrl(prov, mdl, key, customEndpoint);
+    if (!url.isValid() || url.isEmpty()) {
+        emit aiConnectionTested(false, tr("请先填写有效的 OpenAI 兼容端点 URL（如 https://integrate.api.nvidia.com/v1/chat/completions）"), 0);
+        return;
+    }
+
+    const int timeoutMs = (prov == QStringLiteral("nvidia") || prov == QStringLiteral("custom")) ? 45000 : 25000;
     QNetworkRequest req;
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-    req.setTransferTimeout(15000); // 15秒测试超时
+    req.setTransferTimeout(timeoutMs);
     req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("GoldPriceBarLite/1.4.0 (AI Connection Tester)"));
+    req.setUrl(url);
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
 
     QByteArray postData;
-    if (provLow == QStringLiteral("gemini")) {
-        QString m = mdl;
-        if (m.startsWith(QStringLiteral("models/"))) m = m.mid(7);
-        const QUrl url(QStringLiteral("https://generativelanguage.googleapis.com/v1beta/models/%1:generateContent?key=%2")
-                           .arg(m, QString::fromUtf8(QUrl::toPercentEncoding(key))));
-        req.setUrl(url);
-        req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    if (prov == QStringLiteral("gemini")) {
         QJsonObject body;
         QJsonArray contents;
         QJsonObject userMsg;
@@ -1000,28 +1177,10 @@ void QmlBridge::testAiConnection(const QString &provider, const QString &apiKey,
         body.insert(QStringLiteral("generationConfig"), genCfg);
         postData = QJsonDocument(body).toJson(QJsonDocument::Compact);
     } else {
-        QUrl url;
-        if (!customEndpoint.trimmed().isEmpty()) {
-            url = QUrl(customEndpoint.trimmed());
-        } else if (provLow == QStringLiteral("deepseek")) {
-            url = QUrl(QStringLiteral("https://api.deepseek.com/chat/completions"));
-        } else if (provLow == QStringLiteral("glm") || provLow == QStringLiteral("zhipu")) {
-            url = QUrl(QStringLiteral("https://open.bigmodel.cn/api/paas/v4/chat/completions"));
-        } else if (provLow == QStringLiteral("qwen")) {
-            url = QUrl(QStringLiteral("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"));
-        } else if (provLow == QStringLiteral("moonshot")) {
-            url = QUrl(QStringLiteral("https://api.moonshot.cn/v1/chat/completions"));
-        } else if (provLow == QStringLiteral("openai")) {
-            url = QUrl(QStringLiteral("https://api.openai.com/v1/chat/completions"));
-        } else {
-            url = QUrl(QStringLiteral("https://api.x.ai/v1/chat/completions"));
-        }
-        req.setUrl(url);
-        req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
         req.setRawHeader("Authorization", QByteArray("Bearer ") + key.toUtf8());
         QJsonObject body;
         body.insert(QStringLiteral("model"), mdl);
-        body.insert(QStringLiteral("max_tokens"), 5);
+        body.insert(QStringLiteral("max_tokens"), 16);
         QJsonArray messages;
         messages.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), QStringLiteral("ping")}});
         body.insert(QStringLiteral("messages"), messages);
@@ -1031,59 +1190,32 @@ void QmlBridge::testAiConnection(const QString &provider, const QString &apiKey,
     auto timer = std::make_shared<QElapsedTimer>();
     timer->start();
 
-    QNetworkReply *reply = m_modelsNam->post(req, postData);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, timer, provider, mdl]() {
+    m_testReply = m_modelsNam->post(req, postData);
+    connect(m_testReply, &QNetworkReply::finished, this, [this, timer, timeoutMs, prov, mdl]() {
+        QNetworkReply *reply = m_testReply.data();
+        m_testReply.clear();
+        if (!reply) return;
+
         const qint64 latency = timer->elapsed();
         const auto err = reply->error();
         const QString errStr = reply->errorString();
         const int statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        const QByteArray resp = reply->readAll();
+        const QByteArray resp = reply->isOpen() ? reply->readAll() : QByteArray();
         reply->deleteLater();
 
-        if (err == QNetworkReply::NoError && statusCode >= 200 && statusCode < 300) {
+        const QString apiErrMsg = AgentAiService::extractApiErrorMessage(resp);
+        if (err == QNetworkReply::NoError && statusCode >= 200 && statusCode < 300 && apiErrMsg.isEmpty()) {
             const QString msg = tr("连接成功！模型 [%1] 响应正常，延迟: %2 ms").arg(mdl, QString::number(latency));
-            Logger::info(QStringLiteral("testAiConnection success: %1 (model=%2 latency=%3ms)").arg(provider, mdl, QString::number(latency)));
+            Logger::info(QStringLiteral("testAiConnection success: %1 (model=%2 latency=%3ms)").arg(prov, mdl, QString::number(latency)));
             emit aiConnectionTested(true, msg, static_cast<int>(latency));
             return;
         }
 
-        QString apiErrMsg;
-        if (!resp.isEmpty()) {
-            const QJsonDocument doc = QJsonDocument::fromJson(resp);
-            if (doc.isObject()) {
-                if (doc.object().contains(QStringLiteral("error"))) {
-                    const QJsonValue ev = doc.object().value(QStringLiteral("error"));
-                    if (ev.isObject()) {
-                        apiErrMsg = ev.toObject().value(QStringLiteral("message")).toString();
-                    } else if (ev.isString()) {
-                        apiErrMsg = ev.toString();
-                    }
-                }
-            }
-        }
+        const QString friendlyMsg = AgentAiService::formatNetworkErrorMessage(
+            prov, mdl, err, errStr, statusCode, latency, timeoutMs, resp);
 
-        QString friendlyMsg;
-        if (err == QNetworkReply::ProxyConnectionRefusedError || errStr.contains(QStringLiteral("Proxy"), Qt::CaseInsensitive)) {
-            friendlyMsg = tr("无法连接本地代理 (%1:%2)！请检查 Clash/V2Ray 是否开启，或在「网络代理」设置中关闭代理或修改端口。")
-                              .arg(AppSettings::instance().proxyHost(), QString::number(AppSettings::instance().proxyPort()));
-        } else if (statusCode == 401) {
-            friendlyMsg = tr("鉴权失败 (HTTP 401)！API Key 无效或未激活，请核对 Key 与服务商是否匹配。");
-        } else if (statusCode == 404) {
-            friendlyMsg = tr("模型不存在或已下线 (HTTP 404)！该模型 [%1] 无法调用，请在下拉菜单选择其他模型。").arg(mdl);
-        } else if (statusCode == 429) {
-            friendlyMsg = tr("调用超限或额度耗尽 (HTTP 429)！免费配额已用尽或请求过于频繁，请稍后再试或充值。");
-        } else if (err == QNetworkReply::TimeoutError) {
-            friendlyMsg = tr("连接超时 (15s)！若使用海外模型 (如 Gemini/OpenAI)，需在高级设置中配置有效网络代理。");
-        } else if (err == QNetworkReply::HostNotFoundError) {
-            friendlyMsg = tr("无法解析服务器域名！请检查网络连接及 DNS 配置。");
-        } else if (!apiErrMsg.isEmpty()) {
-            friendlyMsg = tr("服务商报错 (HTTP %1): %2").arg(QString::number(statusCode), apiErrMsg);
-        } else {
-            friendlyMsg = tr("连接失败: %1 (HTTP %2)").arg(errStr, QString::number(statusCode));
-        }
-
-        Logger::warn(QStringLiteral("testAiConnection failed: %1 (model=%2 status=%3 err=%4 apiMsg=%5)")
-                         .arg(provider, mdl, QString::number(statusCode), errStr, apiErrMsg));
+        Logger::warn(QStringLiteral("testAiConnection failed: %1 (model=%2 status=%3 err=%4 elapsed=%5ms apiMsg=%6)")
+                         .arg(prov, mdl, QString::number(statusCode), errStr, QString::number(latency), apiErrMsg));
         emit aiConnectionTested(false, friendlyMsg, static_cast<int>(latency));
     });
 }
@@ -1096,9 +1228,36 @@ void QmlBridge::ensureSecondaryNam() {
     if (!m_secondaryNam) {
         m_secondaryNam = new QNetworkAccessManager(this);
     }
-    if (m_secondaryNam->proxy().type() != QNetworkProxy::NoProxy) {
-        m_secondaryNam->setProxy(QNetworkProxy(QNetworkProxy::NoProxy));
+}
+
+void QmlBridge::startSecondaryCandidate(const QString &sec, int candidateIdx, bool forceDirectFallback) {
+    ensureSecondaryNam();
+    if (!m_secondaryNam)
+        return;
+    if (candidateIdx < 0 || candidateIdx >= m_secondaryCandidates.size())
+        return;
+
+    m_secondaryCandidateIdx = candidateIdx;
+    m_secondaryDirectRetry = forceDirectFallback;
+    const PriceFetchCandidate &cand = m_secondaryCandidates.at(candidateIdx);
+    PriceService::configureProxyForCandidate(m_secondaryNam, cand, forceDirectFallback);
+
+    QNetworkRequest req(cand.url);
+    req.setHeader(QNetworkRequest::UserAgentHeader,
+                  QStringLiteral("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"));
+    if (!cand.referer.isEmpty()) {
+        req.setRawHeader("Referer", cand.referer.toUtf8());
     }
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
+    m_secondaryActiveTimeoutMs = qMax(1500, cand.timeoutMs);
+    req.setTransferTimeout(m_secondaryActiveTimeoutMs);
+    req.setRawHeader("Accept", "*/*");
+
+    QNetworkReply *reply = m_secondaryNam->get(req);
+    m_secondaryReply = reply;
+    m_secondaryRequestStartMs = QDateTime::currentMSecsSinceEpoch();
+    connect(reply, &QNetworkReply::finished, this, [this, reply, sec]() { onSecondaryFinished(reply, sec); });
 }
 
 void QmlBridge::onSecondaryTimer() {
@@ -1117,10 +1276,12 @@ void QmlBridge::onSecondaryTimer() {
 
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     if (m_secondaryReply) {
-        if (m_secondaryRequestStartMs > 0 && (nowMs - m_secondaryRequestStartMs < 5000) && m_secondaryReply->isRunning()) {
+        const qint64 stallLimitMs = qMax(4500LL, static_cast<qint64>(m_secondaryActiveTimeoutMs) + 1200LL);
+        if (m_secondaryRequestStartMs > 0 && (nowMs - m_secondaryRequestStartMs < stallLimitMs) && m_secondaryReply->isRunning()) {
             return;
         }
-        // 超过 5 秒未返回的卡死请求，安全断开后终止并释放，避免信号重入
+        // 超过当前候选超时阈值的卡死请求，标记冷却并安全终止释放，避免信号重入
+        m_secondaryCooldown.markFailed(m_secondaryCandidateIdx, nowMs, 30000);
         QNetworkReply *old = m_secondaryReply.data();
         m_secondaryReply.clear();
         m_secondaryRequestStartMs = 0;
@@ -1135,87 +1296,78 @@ void QmlBridge::onSecondaryTimer() {
     const QString sec = (primary == QStringLiteral("gj") || primary == QStringLiteral("xau"))
                             ? QStringLiteral("zs")
                             : QStringLiteral("gj");
-    const QUrl url(QStringLiteral("https://jin.20021002.xyz/api.php?type=%1&_t=%2").arg(sec).arg(nowMs));
-    QNetworkRequest req(url);
-    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("GoldPriceBarLite/1.3.10"));
-    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-    req.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
-    req.setTransferTimeout(3500);
-    req.setRawHeader("Accept", "*/*");
+    if (m_secondaryLastType != sec) {
+        m_secondaryLastType = sec;
+        m_secondaryCooldown.reset();
+    }
+    m_secondaryCandidates = PriceService::buildCandidates(sec);
+    if (m_secondaryCandidates.isEmpty())
+        return;
 
-    QNetworkReply *reply = m_secondaryNam->get(req);
-    m_secondaryReply = reply;
-    m_secondaryRequestStartMs = nowMs;
-    connect(reply, &QNetworkReply::finished, this, [this, reply, sec]() { onSecondaryFinished(reply, sec); });
+    const int firstIdx = m_secondaryCooldown.selectFirstAvailable(m_secondaryCandidates.size(), nowMs);
+    startSecondaryCandidate(sec, firstIdx, false);
 }
 
 void QmlBridge::onSecondaryFinished(QNetworkReply *reply, const QString &sec) {
-    if (m_secondaryReply.data() == reply) {
-        m_secondaryReply.clear();
-        m_secondaryRequestStartMs = 0;
+    if (m_secondaryReply.data() != reply) {
+        if (reply)
+            reply->deleteLater();
+        return;
     }
+    m_secondaryReply.clear();
+    m_secondaryRequestStartMs = 0;
     if (!reply)
         return;
-    reply->deleteLater();
+
+    const int tried = m_secondaryCandidateIdx;
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+
+    auto advanceSecondary = [this, sec, tried, nowMs]() {
+        m_secondaryCooldown.markFailed(tried, nowMs, 30000);
+        const int nextIdx = m_secondaryCooldown.nextAvailableAfter(tried, m_secondaryCandidates.size(), nowMs);
+        if (nextIdx >= 0) {
+            startSecondaryCandidate(sec, nextIdx, false);
+        }
+    };
 
     if (reply->error() != QNetworkReply::NoError) {
-        // Logger::warn(QStringLiteral("Secondary price fetch error: %1 (%2)").arg(reply->errorString(), reply->url().toString()));
-        if (m_secondaryNam && m_secondaryNam->proxy().type() != QNetworkProxy::NoProxy) {
-            m_secondaryNam->setProxy(QNetworkProxy(QNetworkProxy::NoProxy));
+        const auto err = reply->error();
+        const QString errStr = reply->errorString();
+        reply->deleteLater();
+        if (err == QNetworkReply::OperationCanceledError)
+            return;
+
+        Logger::warn(QStringLiteral("Secondary price fetch error (sec=%1 slot=%2): %3")
+                         .arg(sec).arg(tried).arg(errStr));
+        if (m_secondaryNam && m_secondaryNam->proxy().type() != QNetworkProxy::NoProxy && !m_secondaryDirectRetry) {
+            startSecondaryCandidate(sec, tried, true);
+            return;
         }
-        // 如果是国际金且主源失败，自动请求备用源
-        if (sec == QStringLiteral("gj") && !m_secondaryReply) {
-            const QUrl backupUrl(AppSettings::instance().backupPriceUrl1());
-            if (backupUrl.isValid()) {
-                // Logger::info(QStringLiteral("Secondary price fallback to backup: %1").arg(backupUrl.toString()));
-                QNetworkRequest bReq(backupUrl);
-                bReq.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("GoldPriceBarLite/1.3.10"));
-                bReq.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-                bReq.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
-                bReq.setTransferTimeout(8000);
-                QNetworkReply *bReply = m_secondaryNam->get(bReq);
-                m_secondaryReply = bReply;
-                m_secondaryRequestStartMs = QDateTime::currentMSecsSinceEpoch();
-                connect(bReply, &QNetworkReply::finished, this, [this, bReply]() {
-                    onSecondaryFinished(bReply, QStringLiteral("backup"));
-                });
-            }
-        }
+        advanceSecondary();
         return;
     }
+
     const QByteArray raw = reply->readAll();
-    const QJsonDocument doc = QJsonDocument::fromJson(raw);
-    if (!doc.isObject()) {
-        Logger::warn(QStringLiteral("Secondary price JSON parse failed: %1").arg(QString::fromUtf8(raw.left(120))));
-        return;
-    }
+    reply->deleteLater();
 
     double price = 0.0;
+    double change = 0.0;
     QString name;
-    const QJsonObject rootObj = doc.object();
-    if (rootObj.contains(QStringLiteral("data")) && rootObj.value(QStringLiteral("data")).isObject()) {
-        const QJsonObject data = rootObj.value(QStringLiteral("data")).toObject();
-        price = data.value(QStringLiteral("price")).toDouble();
-        if (price <= 0.0) price = data.value(QStringLiteral("price")).toString().toDouble();
-        name = data.value(QStringLiteral("name")).toString();
-    } else if (rootObj.contains(QStringLiteral("price"))) {
-        price = rootObj.value(QStringLiteral("price")).toDouble();
-        if (price <= 0.0) price = rootObj.value(QStringLiteral("price")).toString().toDouble();
-        name = rootObj.value(QStringLiteral("name")).toString();
-    }
-
-    if (price <= 0.0) {
-        Logger::warn(QStringLiteral("Secondary price invalid or missing in data: %1").arg(QString::fromUtf8(raw.left(120))));
+    QString currency;
+    if (!PriceService::parseQuotePayload(raw, sec, price, change, name, currency) || price <= 0.0) {
+        Logger::warn(QStringLiteral("Secondary price parse failed (sec=%1 slot=%2): %3")
+                         .arg(sec).arg(tried).arg(QString::fromUtf8(raw.left(120))));
+        advanceSecondary();
         return;
     }
 
-    const QString shortName = (name.contains(QStringLiteral("伦敦")) || name.toLower().contains(QStringLiteral("xau")) || sec == QStringLiteral("gj") || sec == QStringLiteral("backup"))
+    m_secondaryCooldown.markSucceeded(tried);
+    const QString shortName = (name.contains(QStringLiteral("伦敦")) || name.toLower().contains(QStringLiteral("xau")) || sec == QStringLiteral("gj"))
                                   ? tr("伦")
                                   : (name.contains(QStringLiteral("浙商")) ? tr("浙") : tr("对照"));
     m_secondaryPrice = price;
     m_lastSecondaryPrice = price;
     m_secondaryPriceText = tr("%1 %2").arg(shortName).arg(price, 0, 'f', 2);
-    // Logger::info(QStringLiteral("Secondary price updated: %1 (price: %2)").arg(m_secondaryPriceText).arg(price, 0, 'f', 2));
     emit secondaryPriceChanged();
     if (m_chartWindow) {
         m_chartWindow->onSecondaryPriceUpdated(price);
@@ -1223,7 +1375,7 @@ void QmlBridge::onSecondaryFinished(QNetworkReply *reply, const QString &sec) {
 
     if (m_price > 0.0) {
         ExtremeDatabase::instance().insertSecondaryQuote(QDateTime::currentDateTime(),
-            AppSettings::instance().dataSource(), m_price, QStringLiteral("gj"), price);
+            AppSettings::instance().dataSource(), m_price, sec, price);
         evaluatePremium(m_price);
     }
 }
@@ -1499,7 +1651,10 @@ void QmlBridge::evaluateDecision(double price) {
     if (actHigh <= 0.0) actHigh = m_price;
     if (actLow <= 0.0) actLow = m_price;
 
-    const auto ptsSamples = ExtremeDatabase::instance().loadIntradaySamples(QDate::currentDate(), src);
+    auto ptsSamples = HistoryCache::instance().todayPoints();
+    if (ptsSamples.isEmpty()) {
+        ptsSamples = ExtremeDatabase::instance().loadIntradaySamples(QDate::currentDate(), src);
+    }
     std::vector<goldsdk::IntradayPoint> pts;
     pts.reserve(ptsSamples.size() + 1);
     for (const auto &p : ptsSamples) {
@@ -1513,6 +1668,14 @@ void QmlBridge::evaluateDecision(double price) {
         cur.epochMs = QDateTime::currentMSecsSinceEpoch();
         cur.price = price;
         pts.push_back(cur);
+    }
+
+    const qint64 nowEvalMs = QDateTime::currentMSecsSinceEpoch();
+    const QDate todayDate = QDate::currentDate();
+    if (m_cachedAtrSrc != src || m_cachedAtrMs == 0 || (nowEvalMs - m_cachedAtrMs) >= 60000LL) {
+        m_cachedDecisionAtr10 = ExtremeDatabase::instance().computeAtr(10, src);
+        m_cachedAtrSrc = src;
+        m_cachedAtrMs = nowEvalMs;
     }
 
     const QTime nowT = QTime::currentTime();
@@ -1551,22 +1714,33 @@ void QmlBridge::evaluateDecision(double price) {
         ? tr("%1%").arg(res.confidence * 100.0, 0, 'f', 0)
         : tr("—");
     } else {
-        auto& db = ExtremeDatabase::instance();
-        goldsdk::ForecastContext fctx;
+        if (m_cachedDecisionCtxSrc != src
+            || m_cachedDecisionCtxDate != todayDate
+            || m_cachedDecisionCtxMs == 0
+            || (nowEvalMs - m_cachedDecisionCtxMs) >= 60000LL) {
+            auto& db = ExtremeDatabase::instance();
+            goldsdk::ForecastContext fctxCache;
+            fctxCache.atr = m_cachedDecisionAtr10;
+            fctxCache.prevClose = db.previousClose(src);
+            fctxCache.dailyBars = db.loadRecentDailyBars(45, src);
+            if (fctxCache.dailyBars.size() >= 10) {
+                fctxCache.multiDayTrend = goldsdk::ForecastEngine::multiDayTrendFromBars(fctxCache.dailyBars);
+            }
+            fctxCache.historicalPeakBucketCounts = db.loadHistoricalPeakBucketCounts(60, src);
+            fctxCache.historicalBucketVarWeights = db.loadHistoricalBucketVarWeights(20, src);
+            fctxCache.crossMarketLeadSignal = db.computeCrossMarketLeadSignal(src);
+            fctxCache.sentimentScore = SentimentService::instance().recentMarketImpact(6).decayedScore;
+            fctxCache.conformalScale = db.computeAdaptiveConformalScale(src, 30);
+            m_cachedDecisionCtx = std::move(fctxCache);
+            m_cachedDecisionCtxSrc = src;
+            m_cachedDecisionCtxDate = todayDate;
+            m_cachedDecisionCtxMs = nowEvalMs;
+        }
+        goldsdk::ForecastContext fctx = m_cachedDecisionCtx;
         fctx.actHigh = actHigh;
         fctx.actLow = actLow;
         fctx.dayFraction = dayFrac;
-        fctx.atr = db.computeAtr(10, src);
-        fctx.prevClose = db.previousClose(src);
-        fctx.dailyBars = db.loadRecentDailyBars(45, src);
-        if (fctx.dailyBars.size() >= 10) {
-            fctx.multiDayTrend = goldsdk::ForecastEngine::multiDayTrendFromBars(fctx.dailyBars);
-        }
-        fctx.historicalPeakBucketCounts = db.loadHistoricalPeakBucketCounts(60, src);
-        fctx.historicalBucketVarWeights = db.loadHistoricalBucketVarWeights(20, src);
-        fctx.crossMarketLeadSignal = db.computeCrossMarketLeadSignal(src);
         fctx.sentimentScore = SentimentService::instance().recentMarketImpact(6).decayedScore;
-        fctx.conformalScale = db.computeAdaptiveConformalScale(src, 30);
         const auto fr = goldsdk::ForecastEngine::dayRangeWithContext(pts, fctx);
         if (fr.valid && fr.predHigh > fr.predLow) {
             predHigh = fr.predHigh;
@@ -1651,7 +1825,7 @@ void QmlBridge::evaluateDecision(double price) {
         if (pts.size() >= 12) {
             goldsdk::PatternConfig pcfg;
             pcfg.feeRate = (src == QStringLiteral("gj") || src == QStringLiteral("xau")) ? 0.0 : AppSettings::instance().feeRate();
-            pcfg.atr = ExtremeDatabase::instance().computeAtr(10, src);
+            pcfg.atr = m_cachedDecisionAtr10;
             pcfg.predHigh = predHigh;
             pcfg.predLow = predLow;
             const auto lastFc = ForecastService::instance().lastForecast();
@@ -1683,8 +1857,33 @@ void QmlBridge::evaluateDecision(double price) {
         const double breakEvenPrice = (feeRate > 0.0 && feeRate < 0.1) ? (posCost / (1.0 - feeRate)) : posCost;
         const bool isInProfit = (posGrams > 0.0 && posCost > 0.0 && price > breakEvenPrice + 0.15);
 
-        // 0. ATR 移动追踪止盈检测（必须真正处于正收益盈利状态，严禁浮亏状态下误判为“止盈”）
-        if (patTrailingStop > 0.0 && posGrams > 0.0 && isInProfit && price <= qMax(breakEvenPrice + 0.10, patTrailingStop)) {
+        const double rangeSoFar = qMax(0.05, actHigh - actLow);
+        const double curAtr = ExtremeDatabase::instance().computeAtr(10, src);
+        const double effAtr = curAtr > 0.1 ? curAtr : (price > 1000.0 ? 25.0 : 4.0);
+
+        // 短线动量与转折点判定（按时间窗口回溯约 5~10 分钟，避免采样率波动影响）
+        const int nPts = static_cast<int>(pts.size());
+        const int64_t curEpochMs = pts.back().epochMs;
+        double prevP = (nPts >= 6) ? pts[nPts - 6].price : pts.front().price;
+        for (int i = nPts - 1; i >= 0; --i) {
+            if (curEpochMs - pts[i].epochMs >= 5 * 60 * 1000) {
+                prevP = pts[i].price;
+                break;
+            }
+        }
+        const double shortSlope = price - prevP;
+
+        // 0. ATR 移动追踪止盈检测（仅在真正盈利且峰值高出保本线足够空间、出现回落拐头时触发；严禁被空头形态价位误触发）
+        const double minPeakProfitForTrail = qMax(3.5, effAtr * 0.45);
+        double effTrailingStop = 0.0;
+        if (isInProfit && actHigh >= breakEvenPrice + minPeakProfitForTrail) {
+            const double chandelierStop = qMax(breakEvenPrice + 0.15, actHigh - qMax(2.5, effAtr * 0.55));
+            effTrailingStop = (!patternIsSell && patTrailingStop > 0.0 && patTrailingStop < actHigh)
+                                  ? qMax(patTrailingStop, chandelierStop)
+                                  : chandelierStop;
+        }
+
+        if (effTrailingStop > 0.0 && posGrams > 0.0 && isInProfit && price <= effTrailingStop && shortSlope < 0.0) {
             level = 5;
             tag = tr("🎯 触及移动止盈·锁定利润");
             color = QStringLiteral("#FF7875");
@@ -1692,31 +1891,14 @@ void QmlBridge::evaluateDecision(double price) {
             const double curProfit = (price - posCost) * posGrams - (price * posGrams * feeRate);
             advice = tr("现价 %1 触及动态移动止盈/保盈线 %2（持仓成本 %3，保本线 %4），当前实现净浮盈 +%5 元，建议果断落袋为安锁定正收益！")
                          .arg(price, 0, 'f', 2)
-                         .arg(patTrailingStop, 0, 'f', 2)
+                         .arg(effTrailingStop, 0, 'f', 2)
                          .arg(posCost, 0, 'f', 2)
                          .arg(breakEvenPrice, 0, 'f', 2)
                          .arg(curProfit, 0, 'f', 1);
         } else {
-            const double rangeSoFar = qMax(0.05, actHigh - actLow);
-            const double curAtr = ExtremeDatabase::instance().computeAtr(10, src);
-            const double effAtr = curAtr > 0.1 ? curAtr : (price > 1000.0 ? 25.0 : 4.0);
-
             // 自适应容差：在窄幅震荡时收缩，在宽幅时适应 ATR，避免微涨/微跌误触发
             const double zoneTol = qBound(0.05, effAtr * 0.12, qMax(0.08, rangeSoFar * 0.20));
 
-            // 短线动量与转折点判定（回溯最近 15 根采样点）
-            double recentMin = price;
-            double recentMax = price;
-            const int nPts = static_cast<int>(pts.size());
-            const int lookback = qMin(15, nPts);
-            for (int i = nPts - lookback; i < nPts; ++i) {
-                if (i >= 0) {
-                    recentMin = qMin(recentMin, pts[i].price);
-                    recentMax = qMax(recentMax, pts[i].price);
-                }
-            }
-            const double prevP = (nPts >= 6) ? pts[nPts - 6].price : pts.front().price;
-            const double shortSlope = price - prevP; // 5个点前的微观斜率动量
             const double reboundFromLow = price - actLow;
             const double pullbackFromHigh = actHigh - price;
 
@@ -1729,14 +1911,23 @@ void QmlBridge::evaluateDecision(double price) {
             const bool isTopStalled = (pullbackFromHigh >= minPullbackConfirm) && (shortSlope <= 0.01);
             const bool isNearLowZone = (predLow > 0.0 && price <= predLow + zoneTol);
             const bool isNearHighZone = (predHigh > 0.0 && price >= predHigh - zoneTol);
-            const bool isBreakingNewHigh = (price >= actHigh - zoneTol * 0.25) || (shortSlope > zoneTol * 0.4);
-            const bool isBreakingNewLow = (price <= actLow + zoneTol * 0.25) || (shortSlope < -zoneTol * 0.4);
+            const bool isBreakingNewHigh = ((price >= actHigh - zoneTol * 0.25) && shortSlope > 0.0) || (shortSlope > zoneTol * 0.4);
+            const bool isBreakingNewLow = ((price <= actLow + zoneTol * 0.25) && shortSlope < 0.0) || (shortSlope < -zoneTol * 0.4);
 
             // 多头推进 / 弱势下探动能判定（杜绝在上行推进中误判为见顶衰竭）
-            const bool isUptrend = (shortSlope > 0.01 && (reboundFromLow >= pullbackFromHigh || pos >= 0.45))
-                                || (pos >= 0.60 && shortSlope >= -0.01 && !isTopStalled);
-            const bool isDowntrend = (shortSlope < -0.01 && (pullbackFromHigh >= reboundFromLow || pos <= 0.55))
-                                  || (pos <= 0.40 && shortSlope <= 0.01 && !isBottomStabilized);
+            const bool isUptrend = (shortSlope > 0.02 && (reboundFromLow >= pullbackFromHigh || pos >= 0.45))
+                                || (pos >= 0.62 && shortSlope >= 0.0 && !isTopStalled);
+            const bool isDowntrend = (shortSlope < -0.02 && (pullbackFromHigh >= reboundFromLow || pos <= 0.55))
+                                  || (pos <= 0.38 && shortSlope <= 0.0 && !isBottomStabilized);
+
+            const auto lastFc = ForecastService::instance().lastForecast();
+            const auto sentiment = SentimentService::instance().recentMarketImpact();
+            const bool isMacroBear = m_multiDayBiasText.contains(QStringLiteral("空")) ||
+                                     lastFc.multiDayBias.contains(QStringLiteral("空")) ||
+                                     sentiment.bias == QStringLiteral("bearish");
+            const bool highAlreadyIn = lastFc.valid && (lastFc.highAlreadyInProb >= 0.70 ||
+                                                        m_predHighTimeWindow.contains(QStringLiteral("已确立")) ||
+                                                        m_predHighTimeWindow.contains(QStringLiteral("已现")));
 
             // 1. 形态破位或关键支撑向下击穿（坚决阻断地板抄底接飞刀）
             if (patternIsSell || (predLow > 0.0 && price < predLow - zoneTol && isBreakingNewLow)) {
@@ -1747,7 +1938,7 @@ void QmlBridge::evaluateDecision(double price) {
 
                     // 关键反向指标防护：若日内预期向上反弹空间充足（>= max(6.0, ATR*0.6)）或现价已进入日内预测低点支撑带，
                     // 说明属于极端超跌区域，严禁给出“破位止损”诱导或执行地板割肉！
-                    const bool hasLargeReboundRoom = (predHigh > 0.0 && (predHigh - price >= qMax(6.0, effAtr * 0.6)));
+                    const bool hasLargeReboundRoom = (predHigh > 0.0 && (predHigh - price >= qMax(6.0, effAtr * 0.6)) && pos <= 0.50);
                     const bool isNearDailySupportZone = (predLow > 0.0 && price <= predLow + zoneTol * 1.2);
 
                     if ((price <= hardStopLossPrice || breakDailySupport) && !hasLargeReboundRoom && !isNearDailySupportZone) {
@@ -1772,7 +1963,7 @@ void QmlBridge::evaluateDecision(double price) {
                                      .arg(predLow, 0, 'f', 2)
                                      .arg(predHigh, 0, 'f', 2);
                     } else {
-                        // 尚在成本波动缓冲区内，仅做持仓防守预警，杜绝因 15 分钟级微观杂波频繁割肉损耗手续费
+                        // 尚在成本波动缓冲区内，仅做持仓防守预警，杜绝因微观杂波频繁割肉损耗手续费
                         level = 4;
                         tag = tr("⚠️ 短线承压·防守观察");
                         color = QStringLiteral("#FAAD14");
@@ -1798,17 +1989,12 @@ void QmlBridge::evaluateDecision(double price) {
             }
             // 2. 形态突破或阻力放量向上突破（顺势多头主升，坚决避免过早卖飞）
             else if (patternIsBuy || (predHigh > 0.0 && price > predHigh + zoneTol * 0.5 && isBreakingNewHigh)) {
-                const auto lastFc = ForecastService::instance().lastForecast();
-                const auto sentiment = SentimentService::instance().recentMarketImpact();
-                const bool isMacroBear = m_multiDayBiasText.contains(QStringLiteral("空")) ||
-                                         lastFc.multiDayBias.contains(QStringLiteral("空")) ||
-                                         sentiment.bias == QStringLiteral("bearish");
-                if (isMacroBear) {
+                if (isMacroBear || highAlreadyIn) {
                     level = 2;
                     tag = tr("⏳ 弱反抽·谨防诱多");
                     color = QStringLiteral("#FAAD14");
                     bg = QStringLiteral("#352814");
-                    advice = tr("虽然分时呈现【%1】，但日线大周期处于空头承压或消息面利空驱动中，分时脉冲极易沦为诱多反抽，切勿在逆势环境下追多接盘！")
+                    advice = tr("虽然分时呈现【%1】，但日线大周期处于空头承压或消息面利空/高点已现压制中，分时脉冲极易沦为诱多反抽，切勿在逆势环境下追多接盘！")
                                  .arg(patternIsBuy ? patName : tr("向上脉冲"));
                 } else {
                     level = 3;
@@ -1817,10 +2003,12 @@ void QmlBridge::evaluateDecision(double price) {
                     bg = QStringLiteral("#163219");
                     if (patternIsBuy) {
                         advice = tr("触发【%1】！%2").arg(patName, patStrategy);
-                        if (patRrr > 0.0) {
+                        if (patRrr > 0.0 && patTrailingStop > 0.0) {
                             advice += tr(" [扣费后净盈亏比 RRR: %1:1 | 移动止盈位: %2]")
                                           .arg(patRrr, 0, 'f', 2)
                                           .arg(patTrailingStop, 0, 'f', 2);
+                        } else if (patRrr > 0.0) {
+                            advice += tr(" [扣费后净盈亏比 RRR: %1:1]").arg(patRrr, 0, 'f', 2);
                         }
                     } else {
                         advice = tr("现价放量突破日内推演阻力位（%1），多头主升浪顺势展开，建议顺势持有，防守线抬升至突破位。").arg(predHigh, 0, 'f', 2);
@@ -1830,12 +2018,6 @@ void QmlBridge::evaluateDecision(double price) {
             // 3. 极值低位区处理：必须区分「探底寻底中（严禁接飞刀）」vs「企稳反弹转折（确认分批买入）」
             else if (isNearLowZone) {
                 if (isBottomStabilized) {
-                    // 转折确认：已从低点止跌并有效反弹，动能衰竭
-                    const auto lastFc = ForecastService::instance().lastForecast();
-                    const auto sentiment = SentimentService::instance().recentMarketImpact();
-                    const bool isMacroBear = m_multiDayBiasText.contains(QStringLiteral("空")) ||
-                                             lastFc.multiDayBias.contains(QStringLiteral("空")) ||
-                                             sentiment.bias == QStringLiteral("bearish");
                     if (isMacroBear) {
                         level = 2;
                         tag = tr("📉 探底微弱反抽·等待筑底");
@@ -1855,7 +2037,6 @@ void QmlBridge::evaluateDecision(double price) {
                                      .arg(m_predLowTimeWindow.isEmpty() ? tr("时段末") : m_predLowTimeWindow);
                     }
                 } else {
-                    // 仍在下探跌落中：未见止跌，严禁接飞刀
                     level = 2;
                     tag = tr("📉 探底寻底中·等待企稳");
                     color = QStringLiteral("#73D13D");
@@ -1867,7 +2048,6 @@ void QmlBridge::evaluateDecision(double price) {
             // 4. 极值高位区处理：必须区分「冲高中顺势（严禁卖飞）」vs「冲高受阻回落（确认分批止盈）」
             else if (isNearHighZone) {
                 if (isTopStalled) {
-                    // 转折确认：冲高受阻，已从最高位回撤确认滞涨
                     level = 5;
                     tag = tr("🎯 冲高受阻·分批止盈");
                     color = QStringLiteral("#FF7875");
@@ -1876,8 +2056,14 @@ void QmlBridge::evaluateDecision(double price) {
                                  .arg(predHigh, 0, 'f', 2)
                                  .arg(pullbackFromHigh, 0, 'f', 2)
                                  .arg(m_predHighTimeWindow.isEmpty() ? tr("时段末") : m_predHighTimeWindow);
+                } else if (isMacroBear) {
+                    level = 4;
+                    tag = tr("⚠️ 冲高承压·逢高防守");
+                    color = QStringLiteral("#FAAD14");
+                    bg = QStringLiteral("#352814");
+                    advice = tr("现价上攻接近推演阻力区（%1），但大周期空头压制仍在，谨防冲高回落，不建议追多，持仓可逢高择机分批止盈/减仓。")
+                                 .arg(predHigh, 0, 'f', 2);
                 } else {
-                    // 正在冲高破高途中：多头强势，顺势持有
                     level = 4;
                     tag = tr("🚀 冲高中·多头顺势");
                     color = QStringLiteral("#FAAD14");
@@ -1897,9 +2083,17 @@ void QmlBridge::evaluateDecision(double price) {
                              .arg(m_predHighTimeWindow)
                              .arg(pullbackFromHigh, 0, 'f', 2);
             }
-            // 6. 顺势多头反弹与推进（上行阶段明确指示多头反弹、顺势持有，杜绝猜顶）
+            // 6. 顺势多头反弹与推进（空头大周期下明确标注短线弱反抽，避免逆势误导追多）
             else if (isUptrend) {
-                if (shortSlope > zoneTol * 0.25 || pos >= 0.68) {
+                if (isMacroBear) {
+                    level = 2;
+                    tag = tr("📈 短线反抽·大势偏空勿追");
+                    color = QStringLiteral("#FAAD14");
+                    bg = QStringLiteral("#352814");
+                    advice = tr("短线虽有技术性反抽（动能 +%1），但日线大周期与消息面偏空压制明显，上方参考阻力 %2，切勿逆势追高。")
+                                 .arg(shortSlope, 0, 'f', 2)
+                                 .arg(predHigh > 0.0 ? QString::number(predHigh, 'f', 2) : tr("前期高位"));
+                } else if (shortSlope > zoneTol * 0.25 || pos >= 0.68) {
                     level = 4;
                     tag = tr("📈 多头反弹·顺势推进");
                     color = QStringLiteral("#52C41A");
@@ -1909,7 +2103,7 @@ void QmlBridge::evaluateDecision(double price) {
                                  .arg(predHigh > 0.0 ? QString::number(predHigh, 'f', 2) : tr("前期高位"))
                                  .arg(m_predHighTimeWindow.isEmpty() ? tr("欧美盘高峰") : m_predHighTimeWindow);
                 } else {
-                    level = 3;
+                    level = 4;
                     tag = tr("📈 偏多运行·顺势持有");
                     color = QStringLiteral("#69C0FF");
                     bg = QStringLiteral("#142738");
@@ -1938,11 +2132,6 @@ void QmlBridge::evaluateDecision(double price) {
                 bg = QStringLiteral("#352814");
                 advice = tr("价格站上MA5(%1)且处于近20日高分位(%2%)，短期多头强势，谨防追高回落。").arg(ma5, 0, 'f', 2).arg(pct20, 0, 'f', 0);
             } else if (pct20 <= 20 && ma5 > 0.0 && price < ma5) {
-                const auto lastFc = ForecastService::instance().lastForecast();
-                const auto sentiment = SentimentService::instance().recentMarketImpact();
-                const bool isMacroBear = m_multiDayBiasText.contains(QStringLiteral("空")) ||
-                                         lastFc.multiDayBias.contains(QStringLiteral("空")) ||
-                                         sentiment.bias == QStringLiteral("bearish");
                 level = 2;
                 if (isMacroBear) {
                     tag = tr("📉 弱势超跌·空仓观望");
@@ -1984,8 +2173,8 @@ void QmlBridge::evaluateDecision(double price) {
             confluence = goldsdk::ForecastEngine::evaluateDecision(pts, dcfg);
 
             if (confluence.valid) {
-                // 费损安全边际拦截：有卖出手续费且共振引擎判定净空间/盈亏比未达门槛时，拦截低赔率买单
-                if (level == 3 && dcfg.feeRate > 0.0 && !confluence.feeEdgeSatisfied && confluence.score < 68) {
+                // 费损安全边际严格一票拦截：只要存在卖出手续费且扣费净利/盈亏比未达安全边际，严禁给出买入信号（修复 score>=68 绕过漏洞）
+                if (level == 3 && dcfg.feeRate > 0.0 && !confluence.feeEdgeSatisfied) {
                     level = 2;
                     tag = tr("⏳ 盈亏比不足·观望过滤");
                     color = QStringLiteral("#FAAD14");
@@ -2132,22 +2321,30 @@ void QmlBridge::evaluateDecision(double price) {
 }
 
 void QmlBridge::updatePnL(double price) {
-    const double grams = AppSettings::instance().positionGrams();
-    const double cost = AppSettings::instance().positionCost();
-    if (grams > 0.0 && cost > 0.0 && price > 0.0) {
+    const PositionPnL res = AppSettings::instance().calculateCurrentPositionPnL(price);
+    if (res.valid) {
         m_hasPosition = true;
-        const double pnl = (price - cost) * grams;
-        const double pct = (price - cost) / cost * 100.0;
-        if (pnl >= 0.0) {
-            m_pnlText = tr("盈 +%1 (+%2%)").arg(pnl, 0, 'f', 1).arg(pct, 0, 'f', 2);
+        if (res.netPnl >= 0.0) {
+            m_pnlText = tr("盈 +%1 (+%2%)").arg(res.netPnl, 0, 'f', 1).arg(res.netPct, 0, 'f', 2);
             m_pnlColor = QStringLiteral("#FF4D4F");
         } else {
-            m_pnlText = tr("亏 %1 (%2%)").arg(pnl, 0, 'f', 1).arg(pct, 0, 'f', 2);
+            m_pnlText = tr("亏 %1 (%2%)").arg(res.netPnl, 0, 'f', 1).arg(res.netPct, 0, 'f', 2);
             m_pnlColor = QStringLiteral("#52C41A");
+        }
+        if (res.feeRate > 0.0) {
+            const QString grossSign = (res.grossPnl >= 0.0) ? QStringLiteral("+") : QStringLiteral("");
+            m_pnlTooltip = tr("扣费后净浮盈亏（已扣 %1% 卖出费 ¥%2，毛盈亏 %3%4 元；点击查看详情）")
+                               .arg(QString::number(res.feeRate * 100.0, 'g', 4))
+                               .arg(res.sellFee, 0, 'f', 1)
+                               .arg(grossSign)
+                               .arg(res.grossPnl, 0, 'f', 1);
+        } else {
+            m_pnlTooltip = tr("本地持仓浮动盈亏（当前品种免手续费；点击展开/关闭模拟交易详情）");
         }
     } else {
         m_hasPosition = false;
         m_pnlText.clear();
+        m_pnlTooltip.clear();
     }
     emit pnlChanged();
     emit positionChanged();
@@ -2208,10 +2405,17 @@ QString QmlBridge::buildDailyReportText() const {
                      .arg(high - low, 0, 'f', 2)
                      .arg(low > 0 ? (high - low) / low * 100.0 : 0.0, 0, 'f', 2);
     const double grams = AppSettings::instance().positionGrams();
-    const double cost = AppSettings::instance().positionCost();
-    if (grams > 0 && cost > 0 && price > 0) {
-        const double pnl = (price - cost) * grams;
-        lines += tr("持仓浮盈亏：%1 元（%2 克）\n").arg(pnl, 0, 'f', 1).arg(grams, 0, 'f', 3);
+    const PositionPnL pnl = AppSettings::instance().calculateCurrentPositionPnL(price);
+    if (pnl.valid) {
+        if (pnl.feeRate > 0.0) {
+            lines += tr("持仓净浮盈亏：%1 元（%2 克，已扣 %3% 卖出费 %4 元）\n")
+                         .arg(pnl.netPnl, 0, 'f', 1)
+                         .arg(grams, 0, 'f', 3)
+                         .arg(QString::number(pnl.feeRate * 100.0, 'g', 4))
+                         .arg(pnl.sellFee, 0, 'f', 2);
+        } else {
+            lines += tr("持仓浮盈亏：%1 元（%2 克）\n").arg(pnl.netPnl, 0, 'f', 1).arg(grams, 0, 'f', 3);
+        }
     }
     if (m_secondaryPrice > 0)
         lines += tr("对照价：%1\n").arg(m_secondaryPrice, 0, 'f', 2);
@@ -2285,11 +2489,14 @@ void QmlBridge::checkEventAlerts() {
 // ============================================================
 void QmlBridge::openAgentWindow() {
     Logger::info(QStringLiteral("QmlBridge::openAgentWindow called"));
-    if (m_agentWindow) {
-        m_agentWindow->setVisible(true);
-        m_agentWindow->show();
-        m_agentWindow->raise();
-        m_agentWindow->requestActivate();
+    QQuickWindow *win = ensureLazyWindow(
+        m_agentWindow, QStringLiteral("qrc:/qml/AgentWindow.qml"),
+        QStringLiteral("agentWindow"), true, 15000);
+    if (win) {
+        win->setVisible(true);
+        win->show();
+        win->raise();
+        win->requestActivate();
     }
     emit requestShowAgentWindow();
 }
@@ -2312,10 +2519,13 @@ void QmlBridge::toggleAgentWindow() {
 }
 
 void QmlBridge::openAgentCardWindow() {
-    if (m_agentCardWindow) {
-        m_agentCardWindow->setVisible(true);
-        m_agentCardWindow->show();
-        m_agentCardWindow->raise();
+    QQuickWindow *win = ensureLazyWindow(
+        m_agentCardWindow, QStringLiteral("qrc:/qml/AgentNotificationCard.qml"),
+        QStringLiteral("agentCardWindow"), true, 2000);
+    if (win) {
+        win->setVisible(true);
+        win->show();
+        win->raise();
     }
 }
 
@@ -2351,6 +2561,22 @@ void QmlBridge::advanceCurriculumDay(const QString &taskId) {
 
 void QmlBridge::setCurriculumDay(const QString &taskId, int day) {
     AgentService::instance().setCurriculumDay(taskId, day);
+}
+
+QVariantList QmlBridge::getCurriculumCourses(const QString &language) const {
+    return AgentService::instance().getCurriculumCourses(language);
+}
+
+QVariantMap QmlBridge::getCurriculumCourseMeta(const QString &courseOrAgentId) const {
+    return AgentService::instance().getCurriculumCourseMeta(courseOrAgentId);
+}
+
+QString QmlBridge::resolveCurriculumCourseId(const QString &courseOrAgentId) const {
+    return AgentService::instance().resolveCurriculumCourseId(courseOrAgentId);
+}
+
+bool QmlBridge::setCurriculumTaskCourse(const QString &taskId, const QString &courseId, bool resetToDayOne) {
+    return AgentService::instance().setCurriculumTaskCourse(taskId, courseId, resetToDayOne);
 }
 
 QVariantMap QmlBridge::getCurriculumTopic(int day) const {
@@ -2486,11 +2712,14 @@ void QmlBridge::openAgentWindowWithTab(int tabIndex, const QString &agentId) {
 }
 
 void QmlBridge::openAgentChatWindow(const QString &initialPrompt, const QString &contextTopic) {
-    if (m_agentChatWindow) {
-        m_agentChatWindow->setVisible(true);
-        m_agentChatWindow->show();
-        m_agentChatWindow->raise();
-        m_agentChatWindow->requestActivate();
+    QQuickWindow *win = ensureLazyWindow(
+        m_agentChatWindow, QStringLiteral("qrc:/qml/AgentAiChatWindow.qml"),
+        QStringLiteral("agentChatWindow"), false, 1500);
+    if (win) {
+        win->setVisible(true);
+        win->show();
+        win->raise();
+        win->requestActivate();
     }
     emit requestOpenAgentChatWindow(initialPrompt, contextTopic);
 }
@@ -2531,11 +2760,23 @@ QString QmlBridge::defaultAiModel() const {
     return AgentAiService::instance().defaultModel();
 }
 
-void QmlBridge::saveAiSettings(const QString &provider, const QString &apiKey, const QString &model) {
-    if (!provider.isEmpty()) AppSettings::instance().setLlmProvider(provider);
-    if (!apiKey.isEmpty()) AppSettings::instance().setXaiApiKey(apiKey);
-    if (!model.isEmpty()) AppSettings::instance().setXaiModel(model);
-    AppSettings::instance().save();
+QString QmlBridge::defaultAiEndpoint() const {
+    return AgentAiService::instance().defaultCustomEndpoint();
+}
+
+void QmlBridge::saveAiSettings(const QString &provider, const QString &apiKey, const QString &model, const QString &customEndpoint) {
+    auto &s = AppSettings::instance();
+    if (!provider.trimmed().isEmpty()) s.setLlmProvider(provider);
+    if (!apiKey.trimmed().isEmpty()) s.setXaiApiKey(apiKey.trimmed());
+    if (!model.trimmed().isEmpty()) s.setXaiModel(model.trimmed());
+    s.setLlmCustomEndpoint(customEndpoint.trimmed());
+    s.save();
+    s.applyNetworkProxy();
+    emit aiSettingsChanged();
+    emit settingsChanged();
+    if (s.forecastOnline()) {
+        ForecastService::instance().requestForecast(QString(), true);
+    }
 }
 
 
@@ -2597,11 +2838,14 @@ QString QmlBridge::positionSummaryText() const {
 
 void QmlBridge::openSimulatedTradesWindow() {
     Logger::info(QStringLiteral("QmlBridge::openSimulatedTradesWindow called"));
-    if (m_simulatedTradesWindow) {
-        m_simulatedTradesWindow->setVisible(true);
-        m_simulatedTradesWindow->show();
-        m_simulatedTradesWindow->raise();
-        m_simulatedTradesWindow->requestActivate();
+    QQuickWindow *win = ensureLazyWindow(
+        m_simulatedTradesWindow, QStringLiteral("qrc:/qml/SimulatedTradesWindow.qml"),
+        QStringLiteral("simulatedTradesWindow"), true, 2000);
+    if (win) {
+        win->setVisible(true);
+        win->show();
+        win->raise();
+        win->requestActivate();
     }
     emit requestShowSimulatedTrades();
 }
@@ -2820,6 +3064,7 @@ void QmlBridge::clearSimulatedTrades() {
 void QmlBridge::checkAutoSimulateTrading(double price, int level, const QString &tag, int sampleCount) {
     if (!AppSettings::instance().autoSimulateTrading() || price <= 0.0) return;
     if (AppSettings::instance().isInQuietHours()) return;
+    if (EventCalendar::isEventBlackoutWindow()) return;
 
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
 
@@ -2868,8 +3113,16 @@ void QmlBridge::checkAutoSimulateTrading(double price, int level, const QString 
 
     const auto sentiment = SentimentService::instance().recentMarketImpact();
 
-    // 买入前进行宏观大势、消息面与空间费损核验
+    // 买入前进行宏观大势、消息面、仓位上限与空间费损核验
     if (isBuySignal && m_lastAutoTradeDecisionTag != tag) {
+        // 0. 自动策略最大仓位风控上限：单日/累计自动持仓不超过 4 批（或 40g），防止震荡反复补仓导致重仓失控
+        const double maxAutoGrams = qMax(batchGrams * 4.0, 40.0);
+        if (autoGrams + 0.01 >= maxAutoGrams) {
+            Logger::info(QStringLiteral("AutoTrade skipped BUY: autoGrams (%1g) reached cap (%2g).")
+                             .arg(autoGrams, 0, 'f', 1).arg(maxAutoGrams, 0, 'f', 1));
+            return;
+        }
+
         // 1. 宏观日线趋势与消息面严控：强空/偏空或利空消息下严禁逆势接飞刀
         const bool isMacroBear = m_multiDayBiasText.contains(QStringLiteral("空")) ||
                                  lastFc.multiDayBias.contains(QStringLiteral("空")) ||
@@ -2880,15 +3133,17 @@ void QmlBridge::checkAutoSimulateTrading(double price, int level, const QString 
             return;
         }
 
-        // 2. 高点已大概率出现：禁止追高
-        if (lastFc.valid && lastFc.highAlreadyInProb >= 0.70) {
-            Logger::info(QStringLiteral("AutoTrade skipped BUY: highAlreadyInProb (%1) >= 0.70.")
-                             .arg(lastFc.highAlreadyInProb));
+        // 2. 高点已大概率出现或高点时段显示已确立：禁止追高
+        if (lastFc.valid && (lastFc.highAlreadyInProb >= 0.70 ||
+                             lastFc.predHighTimeWindow.contains(QStringLiteral("已确立")) ||
+                             lastFc.predHighTimeWindow.contains(QStringLiteral("已现")))) {
+            Logger::info(QStringLiteral("AutoTrade skipped BUY: highAlreadyInProb (%1) / window (%2) indicates peak established.")
+                             .arg(lastFc.highAlreadyInProb).arg(lastFc.predHighTimeWindow));
             return;
         }
 
-        // 3. 空间与摩擦成本核验：浙商积存金卖出扣 0.4%（约3.3~3.5元/g）。
-        // 预期上方空间必须足以覆盖至少 2.5 倍卖出手续费（保留至少 8.5 元/g 的安全空间），否则期望为负，拒绝开仓
+        // 3. 空间与摩擦成本核验：浙商积存金卖出扣 0.4%（约3.0~3.5元/g）。
+        // 预期上方空间必须足以覆盖至少 2.5 倍卖出手续费（保留至少 8.0 元/g 的安全空间），否则期望为负，拒绝开仓
         const double minUpsideRequired = (feeRate > 0.0) ? qMax(8.0, fullCycleFee * 2.5) : 3.0;
         if (m_predHigh > 0.0 && (m_predHigh - price < minUpsideRequired)) {
             Logger::info(QStringLiteral("AutoTrade skipped BUY: expectedUpside (%1) < minUpsideRequired (%2)")
@@ -2905,42 +3160,48 @@ void QmlBridge::checkAutoSimulateTrading(double price, int level, const QString 
     } else if (isSellSignal && m_lastAutoTradeDecisionTag != tag) {
         const double curAtr = ExtremeDatabase::instance().computeAtr(10, src);
         const double effAtr = curAtr > 0.1 ? curAtr : (price > 1000.0 ? 25.0 : 4.0);
+        const bool isProfitTaking = tag.contains(QStringLiteral("止盈")) || tag.contains(QStringLiteral("冲高受阻")) || tag.contains(QStringLiteral("达目标卖出"));
+        const bool isRealNetProfit = (posCost <= 0.0 || price > breakEvenPrice + 0.10);
 
-        // 卖出过滤 1：严禁地板割肉！
-        // 若当日预测高点仍有充裕反弹空间（>= max(6.0, ATR*0.5)），说明处于日内极低超跌区，必须等待反抽，严禁在底部恐慌割肉！
-        if (m_predHigh > 0.0 && (m_predHigh - price >= qMax(6.0, effAtr * 0.5))) {
-            Logger::info(QStringLiteral("AutoTrade skipped SELL on oversold rebound expectation: price (%1), predHigh (%2), upside (%3)")
-                             .arg(price).arg(m_predHigh).arg(m_predHigh - price));
+        // 卖出过滤 0：止盈类操作必须确保扣费后处于真实净收益盈利状态
+        if (isProfitTaking && posCost > 0.0 && !isRealNetProfit) {
+            Logger::info(QStringLiteral("AutoTrade skipped SELL on take-profit: price (%1) <= breakEvenPrice (%2)")
+                             .arg(price).arg(breakEvenPrice));
             return;
         }
 
-        // 卖出过滤 2：若现价处于日内预测低点附近（支撑位带内），坚决禁止地板止损！
-        if (m_predLow > 0.0 && price <= m_predLow + qMax(2.0, effAtr * 0.25)) {
-            Logger::info(QStringLiteral("AutoTrade skipped SELL: price (%1) is near daily predicted support (%2), floor stop-loss prohibited.")
-                             .arg(price).arg(m_predLow));
-            return;
-        }
+        // 止盈单已真实覆盖手续费产生净盈利时，直接落袋，绝不被“严禁地板割肉”误拦截！
+        if (!(isProfitTaking && isRealNetProfit)) {
+            double actHigh = 0.0, actLow = 0.0;
+            HistoryCache::instance().todayHigh(actHigh);
+            HistoryCache::instance().todayLow(actLow);
+            const double posInDay = (actHigh > actLow) ? ((price - actLow) / (actHigh - actLow)) : 0.5;
 
-        // 卖出过滤 3：止盈类操作：必须确保扣费后处于真实净收益盈利状态
-        const bool isProfitTaking = tag.contains(QStringLiteral("止盈")) || tag.contains(QStringLiteral("冲高受阻"));
-        if (isProfitTaking && posCost > 0.0) {
-            if (price <= breakEvenPrice + 0.10) {
-                Logger::info(QStringLiteral("AutoTrade skipped SELL on take-profit: price (%1) <= breakEvenPrice (%2)")
-                                 .arg(price).arg(breakEvenPrice));
+            // 卖出过滤 1（仅针对浮亏防守/割肉）：严禁处于日内下半区地板割肉！
+            if (m_predHigh > 0.0 && posInDay <= 0.50 && (m_predHigh - price >= qMax(6.0, effAtr * 0.5))) {
+                Logger::info(QStringLiteral("AutoTrade skipped defensive SELL on oversold rebound expectation: price (%1), predHigh (%2), pos (%3)")
+                                 .arg(price).arg(m_predHigh).arg(posInDay, 0, 'f', 2));
                 return;
             }
-        }
 
-        // 卖出过滤 4：防守减仓 / 止损类操作：必须经过硬止损线或日线支撑跌破核验，杜绝 15 分钟级微观杂波频繁割肉
-        const bool isDefensiveSell = tag.contains(QStringLiteral("破位")) || tag.contains(QStringLiteral("防守")) || tag.contains(QStringLiteral("失效"));
-        if (isDefensiveSell && posCost > 0.0) {
-            const double hardStopLossPrice = posCost - qMax(3.8, effAtr * 0.75);
-            const double supportBreakTolerance = qBound(1.8, effAtr * 0.35, 3.5);
-            const bool breakDailySupport = (m_predLow > 0.0 && price < m_predLow - supportBreakTolerance);
-            if (price > hardStopLossPrice && !breakDailySupport) {
-                Logger::info(QStringLiteral("AutoTrade skipped SELL on noise: price (%1) > hardStopLoss (%2) and above daily support (%3)")
-                                 .arg(price).arg(hardStopLossPrice).arg(m_predLow - supportBreakTolerance));
+            // 卖出过滤 2（仅针对浮亏防守/割肉）：若现价处于日内预测低点附近（支撑位带内），坚决禁止地板止损！
+            if (m_predLow > 0.0 && price <= m_predLow + qMax(2.0, effAtr * 0.25)) {
+                Logger::info(QStringLiteral("AutoTrade skipped defensive SELL: price (%1) is near daily predicted support (%2), floor stop-loss prohibited.")
+                                 .arg(price).arg(m_predLow));
                 return;
+            }
+
+            // 卖出过滤 3：防守减仓 / 止损类操作：必须经过硬止损线或日线支撑跌破核验，杜绝微观杂波频繁割肉
+            const bool isDefensiveSell = tag.contains(QStringLiteral("破位")) || tag.contains(QStringLiteral("防守")) || tag.contains(QStringLiteral("失效"));
+            if (isDefensiveSell && posCost > 0.0) {
+                const double hardStopLossPrice = posCost - qMax(3.8, effAtr * 0.75);
+                const double supportBreakTolerance = qBound(1.8, effAtr * 0.35, 3.5);
+                const bool breakDailySupport = (m_predLow > 0.0 && price < m_predLow - supportBreakTolerance);
+                if (price > hardStopLossPrice && !breakDailySupport) {
+                    Logger::info(QStringLiteral("AutoTrade skipped SELL on noise: price (%1) > hardStopLoss (%2) and above daily support (%3)")
+                                     .arg(price).arg(hardStopLossPrice).arg(m_predLow - supportBreakTolerance));
+                    return;
+                }
             }
         }
 

@@ -51,6 +51,7 @@ public slots:
 
 protected:
     void showEvent(QShowEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
@@ -231,6 +232,11 @@ private:
     double m_lastPredictLow = 0.0;
     bool m_hasPredict = false;
     qint64 m_lastForecastMs = 0;
+    qint64 m_lastListLogMs = 0;
+    double m_lastListPredHigh = 0.0;
+    double m_lastListPredLow = 0.0;
+    QString m_lastListHighTime;
+    QString m_lastListLowTime;
     QTimer* m_smoothTimer = nullptr;
     QTimer* m_pulseTimer = nullptr;
     qint64 m_markerXMs = 0;
@@ -239,6 +245,11 @@ private:
     bool m_hasMarker = false;
     bool m_pulseOn = false;
     int m_seriesLastIndex = -1;
+    qint64 m_lastTrackerReloadMs = 0;
+    double m_lastSettledHigh = 0.0;
+    double m_lastSettledLow = 0.0;
+    int m_lastSessionStyleState = -1;
+    QString m_lastTrendStyleColor;
 };
 
 #endif // CHARTWINDOW_H

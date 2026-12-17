@@ -109,8 +109,6 @@ ChartWindow::ChartWindow(QWidget *parent) : QWidget(parent) {
   m_clockTimer = new QTimer(this);
   m_clockTimer->setInterval(1000);
   connect(m_clockTimer, &QTimer::timeout, this, &ChartWindow::updateClockAndAdvice);
-  m_clockTimer->start();
-  QTimer::singleShot(0, this, &ChartWindow::updateClockAndAdvice);
 
   m_pulseTimer = new QTimer(this);
   m_pulseTimer->setInterval(450);
@@ -949,14 +947,27 @@ void ChartWindow::onNewPrice(double price, double, const QString &) {
 
     if (m_axisX && m_axisY) {
       const QDateTime xt = QDateTime::fromMSecsSinceEpoch(x);
-      if (xt > m_axisX->max().addSecs(-60)) {
-        const qint64 curSpanSec = qMax(600LL, m_axisX->min().secsTo(m_axisX->max()));
-        const qint64 padSec = qBound(180LL, static_cast<qint64>(curSpanSec * 0.08), 900LL);
-        const QDateTime newMax = xt.addSecs(padSec);
-        if (!m_userZoomedX && m_intradaySpanHours > 0) {
-          m_axisX->setRange(newMax.addSecs(-curSpanSec), newMax);
-        } else {
-          m_axisX->setMax(newMax);
+      if (!m_userZoomedX) {
+        if ((isTodayIntradayMode() || isMultiDayIntradayMode()) && m_intradaySpanHours > 0) {
+          const qint64 curMinMs = m_axisX->min().toMSecsSinceEpoch();
+          const qint64 curMaxMs = m_axisX->max().toMSecsSinceEpoch();
+          const qint64 curSpanMs = qMax(600000LL, curMaxMs - curMinMs);
+          const qint64 curCenterMs = curMinMs + curSpanMs / 2;
+          if (qAbs(x - curCenterMs) >= 30000LL || xt > m_axisX->max().addSecs(-60)) {
+            const qint64 halfSpanMs = curSpanMs / 2;
+            m_axisX->setRange(QDateTime::fromMSecsSinceEpoch(x - halfSpanMs),
+                              QDateTime::fromMSecsSinceEpoch(x + halfSpanMs));
+            autoFitYForVisibleRange();
+          }
+        } else if (xt > m_axisX->max().addSecs(-60)) {
+          const qint64 curSpanSec = qMax(600LL, m_axisX->min().secsTo(m_axisX->max()));
+          const qint64 padSec = qBound(180LL, static_cast<qint64>(curSpanSec * 0.08), 900LL);
+          const QDateTime newMax = xt.addSecs(padSec);
+          if (m_intradaySpanHours > 0) {
+            m_axisX->setRange(newMax.addSecs(-curSpanSec), newMax);
+          } else {
+            m_axisX->setMax(newMax);
+          }
         }
       }
       if (y > m_axisY->max() || y < m_axisY->min()) {
@@ -968,14 +979,23 @@ void ChartWindow::onNewPrice(double price, double, const QString &) {
   double high = 0.0, low = 0.0;
   HistoryCache::instance().todayHigh(high);
   HistoryCache::instance().todayLow(low);
+  const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
   if (price > 0.0) {
     double ah = 0.0, al = 0.0;
     HistoryCache::instance().todayHigh(ah);
     HistoryCache::instance().todayLow(al);
     if (ah > 0.0 && al > 0.0) {
       ForecastTracker::instance().evaluateDayRange(ah, al);
-      ExtremeDatabase::instance().settleForecasts(currentTypeCode(), ah, al);
-      ForecastTracker::instance().loadFromDatabase(currentTypeCode());
+      if (!qFuzzyCompare(ah, m_lastSettledHigh) || !qFuzzyCompare(al, m_lastSettledLow)) {
+        ExtremeDatabase::instance().settleForecasts(currentTypeCode(), ah, al);
+        m_lastSettledHigh = ah;
+        m_lastSettledLow = al;
+        m_lastTrackerReloadMs = 0;
+      }
+      if (m_lastTrackerReloadMs == 0 || (nowMs - m_lastTrackerReloadMs) >= 30000LL) {
+        ForecastTracker::instance().loadFromDatabase(currentTypeCode());
+        m_lastTrackerReloadMs = nowMs;
+      }
     } else {
       ForecastTracker::instance().evaluateWithActual(price, m_plotPoints);
     }
@@ -986,7 +1006,6 @@ void ChartWindow::onNewPrice(double price, double, const QString &) {
                 : (m_plotPoints.isEmpty() ? 0.0 : m_plotPoints.last().second),
       m_lastPredictPrice, m_hasPredict, high, low, m_forecastModeTag);
 
-  const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
   {
     // 基础防抖间隔至少 60 秒，避免随着每个微小价格跳动重算临界线导致频繁变化
     qint64 intervalMs =
@@ -1063,11 +1082,26 @@ void ChartWindow::onPulseTick()
 
 void ChartWindow::showEvent(QShowEvent *event) {
   reloadForecastHistory();
+  if (!m_hasPredict && ForecastService::instance().hasValidForecast()) {
+    onForecastServiceUpdated(ForecastService::instance().lastForecast());
+  }
   ForecastTracker::instance().loadFromDatabase(currentTypeCode());
+  m_lastTrackerReloadMs = QDateTime::currentMSecsSinceEpoch();
   updateFeeDisplay(m_plotPoints.isEmpty() ? 0.0 : m_plotPoints.last().second);
 
   QWidget::showEvent(event);
+  if (m_clockTimer && !m_clockTimer->isActive()) {
+    m_clockTimer->start();
+  }
+  updateClockAndAdvice();
   fetchChartFromApi();
+}
+
+void ChartWindow::hideEvent(QHideEvent *event) {
+  if (m_clockTimer) m_clockTimer->stop();
+  if (m_smoothTimer) m_smoothTimer->stop();
+  if (m_pulseTimer) m_pulseTimer->stop();
+  QWidget::hideEvent(event);
 }
 
 bool ChartWindow::eventFilter(QObject *watched, QEvent *event) {
@@ -1241,42 +1275,59 @@ void ChartWindow::applyFitDataRange()
 
 void ChartWindow::applyIntradaySpanRange()
 {
-    if (!m_axisX || m_plotPoints.isEmpty())
+    if (!m_axisX)
         return;
 
-    QDateTime tFirst = m_plotPoints.first().first;
-    QDateTime lastPt = m_plotPoints.last().first;
-
+    QDateTime overlayFirst;
+    QDateTime overlayLast;
+    if (!m_plotPoints.isEmpty()) {
+        overlayFirst = m_plotPoints.first().first;
+        overlayLast = m_plotPoints.last().first;
+    }
     if (!m_activeOverlayCurves.isEmpty()) {
         for (const auto& curve : m_activeOverlayCurves) {
             if (!curve.series || !curve.series->isVisible() || curve.mappedPoints.isEmpty())
                 continue;
-            if (curve.mappedPoints.first().first < tFirst)
-                tFirst = curve.mappedPoints.first().first;
-            if (curve.mappedPoints.last().first > lastPt)
-                lastPt = curve.mappedPoints.last().first;
+            if (!overlayFirst.isValid() || curve.mappedPoints.first().first < overlayFirst)
+                overlayFirst = curve.mappedPoints.first().first;
+            if (!overlayLast.isValid() || curve.mappedPoints.last().first > overlayLast)
+                overlayLast = curve.mappedPoints.last().first;
         }
     }
+    if (!overlayFirst.isValid() || !overlayLast.isValid())
+        return;
 
-    const QDateTime now = QDateTime::currentDateTime();
-    const QDateTime latestTime = (now > lastPt && now.date() == lastPt.date()) ? now : lastPt;
+    const QDateTime todayFirst = m_plotPoints.isEmpty() ? overlayFirst : m_plotPoints.first().first;
+    const QDateTime todayLast = m_plotPoints.isEmpty() ? QDateTime::currentDateTime() : m_plotPoints.last().first;
 
     QDateTime minTime;
     QDateTime maxTime;
 
     if (m_intradaySpanHours > 0) {
         const qint64 spanSec = static_cast<qint64>(m_intradaySpanHours) * 3600LL;
-        minTime = latestTime.addSecs(-spanSec);
-        if (minTime < tFirst) {
-            minTime = tFirst.addSecs(-180);
+        if (isTodayIntradayMode() || isMultiDayIntradayMode()) {
+            // 默认打开/重定位时，让今日当前点位于水平显示中心（左侧看今日与昨日同刻走势，右侧看昨日后续走势对照）
+            const qint64 halfSpanSec = spanSec / 2;
+            const QDateTime centerTime = todayLast;
+            minTime = centerTime.addSecs(-halfSpanSec);
+            maxTime = centerTime.addSecs(halfSpanSec);
+        } else {
+            const QDateTime now = QDateTime::currentDateTime();
+            const QDateTime latestTime = (now > todayLast && now.date() == todayLast.date()) ? now : todayLast;
+            minTime = latestTime.addSecs(-spanSec);
+            if (minTime < todayFirst) {
+                minTime = todayFirst.addSecs(-180);
+            }
+            const qint64 rightPadSec = qBound(240LL, static_cast<qint64>(spanSec * 0.08), 1500LL);
+            maxTime = latestTime.addSecs(rightPadSec);
         }
-        const qint64 rightPadSec = qBound(240LL, static_cast<qint64>(spanSec * 0.08), 1500LL);
-        maxTime = latestTime.addSecs(rightPadSec);
     } else {
-        const qint64 actualSpanSec = qMax(1800LL, tFirst.secsTo(latestTime));
+        const QDateTime now = QDateTime::currentDateTime();
+        const QDateTime latestTime = (now > overlayLast && now.date() == overlayLast.date()) ? now : overlayLast;
+        const qint64 actualSpanSec = qMax(1800LL, overlayFirst.secsTo(latestTime));
         const qint64 leftPadSec = qBound(120LL, static_cast<qint64>(actualSpanSec * 0.02), 600LL);
         const qint64 rightPadSec = qBound(300LL, static_cast<qint64>(actualSpanSec * 0.06), 1800LL);
-        minTime = tFirst.addSecs(-leftPadSec);
+        minTime = overlayFirst.addSecs(-leftPadSec);
         maxTime = latestTime.addSecs(rightPadSec);
     }
 
@@ -1805,6 +1856,9 @@ void ChartWindow::updateForecast() {
     m_hasPredict = false;
     return;
   }
+  if (!m_hasPredict && ForecastService::instance().hasValidForecast()) {
+    onForecastServiceUpdated(ForecastService::instance().lastForecast());
+  }
   ForecastService::instance().requestForecast(currentTypeCode());
 }
 
@@ -1921,6 +1975,14 @@ void ChartWindow::reloadForecastHistory()
         auto* last = m_sideForecastList->item(m_sideForecastList->count() - 1);
         m_sideForecastList->scrollToItem(last, QAbstractItemView::PositionAtBottom);
         m_sideForecastList->setCurrentItem(last);
+        if (!logs.isEmpty()) {
+            const auto& e = logs.last();
+            m_lastListLogMs = e.madeAt.isValid() ? e.madeAt.toMSecsSinceEpoch() : 0;
+            m_lastListPredHigh = e.predHigh;
+            m_lastListPredLow = e.predLow;
+            m_lastListHighTime = ForecastService::normalizeTo24HourTime(e.predHighTime);
+            m_lastListLowTime = ForecastService::normalizeTo24HourTime(e.predLowTime);
+        }
     }
 }
 
@@ -2027,9 +2089,9 @@ void ChartWindow::updateSidePanelValues(double current, double predict,
         const bool isZs = (code == QStringLiteral("zs"));
         const double feeRate = AppSettings::instance().feeRate(); // 0.004 即 0.4%
         if (isZs && current > 0.0) {
-          if (pat.bias == "看多突破" || pat.bias == "强烈看多" || pat.bias == "多头蓄势") {
+          if (pat.bias == "看多突破" || pat.bias == "强烈看多") {
             const double breakEven = current / (1.0 - feeRate);
-            const double target = pat.resistance > current ? pat.resistance : (pat.breakoutTarget > current ? pat.breakoutTarget : current * 1.015);
+            const double target = pat.breakoutTarget > current ? pat.breakoutTarget : (pat.resistance > current ? pat.resistance : current * 1.015);
             const double targetNet = target * (1.0 - feeRate);
             const double netProfit = targetNet - current;
             desc += QStringLiteral("\n\n【浙商·买入策略排除0.4%手续费测算】\n"
@@ -2069,11 +2131,13 @@ void ChartWindow::updateSidePanelValues(double current, double predict,
         if (pat.rrr > 0.0) {
           desc += QStringLiteral("\n\n【实战风控·利益最大化参数】\n"
                                  "• 预期净盈亏比 (RRR): %1:1 (扣费后)\n"
-                                 "• 动态 ATR 移动止盈/保盈位: %2 元/g\n"
-                                 "• 理论净利润空间: %3 元/g")
+                                 "• 理论净利润空间: %2 元/g")
                       .arg(pat.rrr, 0, 'f', 2)
-                      .arg(pat.atrTrailingStop, 0, 'f', 2)
                       .arg(pat.netReward, 0, 'f', 2);
+          if (pat.atrTrailingStop > 0.0) {
+            desc += QStringLiteral("\n• 动态 ATR 移动止盈/保盈位: %1 元/g")
+                        .arg(pat.atrTrailingStop, 0, 'f', 2);
+          }
         }
 
         m_sidePatternStrategyLabel->setText(desc);
@@ -2176,6 +2240,18 @@ void ChartWindow::updateFeeDisplay(double currentPrice)
     // 0. 日内极值阻力/支撑一票协同：现价触及高点阻力区时，坚决禁止显示买入策略，必须协同展示分批卖出/止盈防守！
     const double predH = lastFc.valid ? lastFc.predHigh : 0.0;
     const double predL = lastFc.valid ? lastFc.predLow : 0.0;
+    const auto sentiment = SentimentService::instance().recentMarketImpact();
+    const bool isMacroBear = lastFc.multiDayBias.contains(QStringLiteral("空"))
+                             || sentiment.bias == QStringLiteral("bearish");
+    const bool highAlreadyIn = lastFc.valid && (lastFc.highAlreadyInProb >= 0.70
+                                                || lastFc.predHighTimeWindow.contains(QStringLiteral("已确立"))
+                                                || lastFc.predHighTimeWindow.contains(QStringLiteral("已现")));
+    double actLow = 0.0;
+    HistoryCache::instance().todayLow(actLow);
+    const double curAtr = ExtremeDatabase::instance().computeAtr(10, code);
+    const double effAtr = curAtr > 0.1 ? curAtr : (currentPrice > 1000.0 ? 25.0 : 4.0);
+    const double minReboundConfirm = qMax(0.10, effAtr * 0.10);
+    const bool isStabilizedFromLow = (actLow > 0.0 && (currentPrice - actLow >= minReboundConfirm));
     const bool touchHigh = (predH > 0.0 && currentPrice >= predH * 0.9985);
     const bool touchLow = (predL > 0.0 && currentPrice <= predL * 1.0015);
 
@@ -2226,55 +2302,98 @@ void ChartWindow::updateFeeDisplay(double currentPrice)
 
     if (touchLow) {
       const double breakEven = isZs ? (currentPrice / (1.0 - feeRate)) : currentPrice;
+      const bool allowLowBuy = !isMacroBear && isStabilizedFromLow;
       QString text;
-      if (isZs) {
-        text = tr("🎯【触及低点支撑】现价 %1 达推演低点区(%2) · 建议企稳分批建仓 (保本价: %3)")
+      if (!allowLowBuy) {
+        text = tr("📉【下探低点支撑区】现价 %1 靠推演低点(%2) · %3")
+                   .arg(currentPrice, 0, 'f', 2)
+                   .arg(predL, 0, 'f', 2)
+                   .arg(isMacroBear ? tr("大势偏空/利空承压，等待右侧筑底勿接飞刀") : tr("尚未企稳反弹，耐心等待止跌确认"));
+      } else if (isZs) {
+        text = tr("🎯【触及低点支撑·已企稳】现价 %1 达推演低点区(%2) · 建议企稳分批建仓 (保本价: %3)")
                    .arg(currentPrice, 0, 'f', 2)
                    .arg(predL, 0, 'f', 2)
                    .arg(breakEven, 0, 'f', 2);
       } else {
-        text = tr("🎯【触及低点支撑】现价 %1 达推演低点区(%2) · 建议企稳分批建仓")
+        text = tr("🎯【触及低点支撑·已企稳】现价 %1 达推演低点区(%2) · 建议企稳分批建仓")
                    .arg(currentPrice, 0, 'f', 2)
                    .arg(predL, 0, 'f', 2);
       }
       m_tbFeeLabel->setVisible(true);
       m_tbFeeLabel->setText(text);
       m_tbFeeLabel->setStyleSheet(
-          "QLabel#tbFeeLabel{"
-          "  background:#132c1c;"
-          "  color:#73d13d;"
-          "  border:1px solid #237804;"
-          "  border-radius:8px;"
-          "  padding:4px 12px;"
-          "  font-size:12px;"
-          "  font-weight:bold;"
-          "}"
-          "QLabel#tbFeeLabel:hover{"
-          "  background:#1b3d27;"
-          "  border-color:#52c41a;"
-          "  color:#95de64;"
-          "}");
+          allowLowBuy
+              ? "QLabel#tbFeeLabel{"
+                "  background:#132c1c;"
+                "  color:#73d13d;"
+                "  border:1px solid #237804;"
+                "  border-radius:8px;"
+                "  padding:4px 12px;"
+                "  font-size:12px;"
+                "  font-weight:bold;"
+                "}"
+                "QLabel#tbFeeLabel:hover{"
+                "  background:#1b3d27;"
+                "  border-color:#52c41a;"
+                "  color:#95de64;"
+                "}"
+              : "QLabel#tbFeeLabel{"
+                "  background:#2b2111;"
+                "  color:#ffc53d;"
+                "  border:1px solid #d48806;"
+                "  border-radius:8px;"
+                "  padding:4px 12px;"
+                "  font-size:12px;"
+                "  font-weight:bold;"
+                "}");
       m_tbFeeLabel->setToolTip(
           tr("【🎯 触及低点支撑提示】\n"
              "• 现价：%1 元/g\n"
              "• 推演低点支撑：%2 元/g\n"
              "• 当日低点确立概率：%3%\n"
-             "• 操作指引：现价已下探至全天推演极值低点支撑区，杀跌动能衰竭，盈亏比极佳，坚决禁止恐慌杀跌！建议企稳后逢低分批建仓/定投。\n"
-             "• 保本卖出价：%4 元/g")
+             "• 操作指引：%4\n"
+             "• 保本卖出价：%5 元/g")
               .arg(currentPrice, 0, 'f', 2)
               .arg(predL, 0, 'f', 2)
               .arg(lastFc.lowAlreadyInProb * 100.0, 0, 'f', 0)
+              .arg(allowLowBuy
+                       ? tr("现价在推演支撑区企稳回升，杀跌动能衰竭，可按风控节奏分批低吸。")
+                       : tr("当前处于大周期偏空压制或尚未出现止跌回升确认，严禁盲目左侧接飞刀，耐心等待右侧企稳信号。"))
               .arg(breakEven, 0, 'f', 2));
       return;
     }
 
-    // 只有确认向上突破或向下跌破时，才呈现鲜明的买入/卖出触发状态！
-    const bool isBuy = pat.valid && (pat.bias == "看多突破" || pat.bias == "强烈看多");
+    // 只有确认向上突破（且非大周期空头压制、非高点已确立、扣费净利达标）或向下跌破时，才呈现鲜明的买入/卖出触发状态！
+    const bool rawBullPat = pat.valid && (pat.bias == "看多突破" || pat.bias == "强烈看多");
+    const bool isBuy = rawBullPat && !isMacroBear && !highAlreadyIn && (!isZs || pat.rrr >= 1.4);
+    const bool isWeakRebound = rawBullPat && (isMacroBear || highAlreadyIn);
     const bool isSell = pat.valid && (pat.bias == "看空破位" || pat.bias == "强烈看空");
+
+    if (isWeakRebound) {
+      m_tbFeeLabel->setVisible(true);
+      m_tbFeeLabel->setText(tr("⏳【弱反抽观察·谨防诱多】%1 · 现价 %2").arg(QString::fromStdString(pat.name)).arg(currentPrice, 0, 'f', 2));
+      m_tbFeeLabel->setStyleSheet(
+          "QLabel#tbFeeLabel{"
+          "  background:#2b2111;"
+          "  color:#ffc53d;"
+          "  border:1px solid #d48806;"
+          "  border-radius:8px;"
+          "  padding:4px 12px;"
+          "  font-size:12px;"
+          "  font-weight:bold;"
+          "}");
+      m_tbFeeLabel->setToolTip(
+          tr("【⏳ 逆势/高位弱反抽警示】\n"
+             "虽然短线分时呈现【%1】，但大周期处于空头趋势或利空/高点确立压制下，极易形成诱多回落，暂停顺势追买建议！\n"
+             "• 现价：%2 元/g")
+              .arg(QString::fromStdString(pat.name))
+              .arg(currentPrice, 0, 'f', 2));
+      return;
+    }
 
     if (isBuy) {
       const double breakEven = isZs ? (currentPrice / (1.0 - feeRate)) : currentPrice;
-      const double target = pat.resistance > currentPrice ? pat.resistance : (pat.breakoutTarget > currentPrice ? pat.breakoutTarget : currentPrice * 1.015);
+      const double target = pat.breakoutTarget > currentPrice ? pat.breakoutTarget : (pat.resistance > currentPrice ? pat.resistance : currentPrice * 1.015);
       const double targetNet = isZs ? (target * (1.0 - feeRate)) : target;
       const double netProfit = targetNet - currentPrice;
 
@@ -2566,8 +2685,22 @@ void ChartWindow::onForecastServiceUpdated(const ForecastResult& res)
                 .arg(res.confidence * 100.0, 0, 'f', 0));
     }
 
-    appendForecastHistoryItem(res.timestamp, res.modeTag, res.brief, res.predHigh, res.predLow,
-                              res.predHighTimeWindow, res.predLowTimeWindow, res.keyCatalyst);
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const bool shouldAppendList = (m_lastListLogMs == 0)
+                                  || ((nowMs - m_lastListLogMs) >= 1200000LL)
+                                  || (qAbs(res.predHigh - m_lastListPredHigh) >= 0.30)
+                                  || (qAbs(res.predLow - m_lastListPredLow) >= 0.30)
+                                  || (res.predHighTimeWindow != m_lastListHighTime)
+                                  || (res.predLowTimeWindow != m_lastListLowTime);
+    if (shouldAppendList) {
+        appendForecastHistoryItem(res.timestamp, res.modeTag, res.brief, res.predHigh, res.predLow,
+                                  res.predHighTimeWindow, res.predLowTimeWindow, res.keyCatalyst);
+        m_lastListLogMs = nowMs;
+        m_lastListPredHigh = res.predHigh;
+        m_lastListPredLow = res.predLow;
+        m_lastListHighTime = res.predHighTimeWindow;
+        m_lastListLowTime = res.predLowTimeWindow;
+    }
 
     double high = 0.0, low = 0.0;
     HistoryCache::instance().todayHigh(high);
@@ -2738,9 +2871,14 @@ void ChartWindow::onSecondaryPriceUpdated(double price) {
   if (price <= 0.0)
     return;
   m_lastCounterpartPrice = price;
+  if (!isVisible())
+    return;
   const QDateTime now = QDateTime::currentDateTime();
   if (m_secondaryPlotPoints.isEmpty() || m_secondaryPlotPoints.last().first.secsTo(now) >= 10) {
     m_secondaryPlotPoints.append({now, price});
+    if (m_secondaryPlotPoints.size() > 4000) {
+      m_secondaryPlotPoints = m_secondaryPlotPoints.mid(m_secondaryPlotPoints.size() - 2000);
+    }
   } else {
     m_secondaryPlotPoints.last() = {now, price};
   }
@@ -2967,6 +3105,9 @@ void ChartWindow::resizeEvent(QResizeEvent *event) {
 }
 
 void ChartWindow::closeEvent(QCloseEvent *event) {
+  if (m_clockTimer) m_clockTimer->stop();
+  if (m_smoothTimer) m_smoothTimer->stop();
+  if (m_pulseTimer) m_pulseTimer->stop();
   if (m_pendingChart) {
     m_pendingChart->disconnect(this);
     m_pendingChart->abort();
@@ -3422,8 +3563,16 @@ void ChartWindow::updateIntradayOverlay()
         return;
     }
 
-    // 确定时间轴对齐基准日期（通常为今日）
-    const QDate baseDate = dayInfos.first().date;
+    // 确定时间轴对齐基准日期（今日分时模式下始终锚定今日，避免今日暂无样本时误将昨日日期当作基准）
+    const QDate baseDate = isTodayIntradayMode() ? today : dayInfos.first().date;
+    const bool hasTodaySlot = (!dayInfos.isEmpty() && dayInfos.first().date == today) || !isTodayIntradayMode();
+    if (!hasTodaySlot && isTodayIntradayMode()) {
+        m_plotPoints.clear();
+        if (m_series) {
+            m_series->clear();
+            m_series->setName(tr("今日"));
+        }
+    }
 
     QList<QLineSeries*> seriesSlots = {
         m_series, m_yesterdaySeries, m_day2Series, m_day3Series, m_day4Series
@@ -3452,7 +3601,8 @@ void ChartWindow::updateIntradayOverlay()
         auto* s = seriesSlots.at(i);
         if (!s) continue;
 
-        if (i >= dayInfos.size() || i >= targetDays) {
+        const int infoIdx = hasTodaySlot ? i : (i - 1);
+        if (infoIdx < 0 || infoIdx >= dayInfos.size() || i >= targetDays) {
             if (s != m_series) {
                 s->clear();
                 s->setVisible(false);
@@ -3460,7 +3610,7 @@ void ChartWindow::updateIntradayOverlay()
             continue;
         }
 
-        const auto& dInfo = dayInfos.at(i);
+        const auto& dInfo = dayInfos.at(infoIdx);
         const auto& raw = dInfo.points;
         if (raw.isEmpty()) {
             if (s != m_series) {
@@ -4198,6 +4348,9 @@ QString ChartWindow::buildAdviceText(double price) const
 
 void ChartWindow::updateClockAndAdvice()
 {
+    if (!isVisible())
+        return;
+
     const QDateTime now = QDateTime::currentDateTime();
     if (m_sideClockLabel)
         m_sideClockLabel->setText(now.toString(QStringLiteral("HH:mm:ss")));
@@ -4207,13 +4360,17 @@ void ChartWindow::updateClockAndAdvice()
     if (m_sideSessionLabel) {
         const QString st = TradingSession::statusText(src, now);
         m_sideSessionLabel->setText(st);
-        m_sideSessionLabel->setStyleSheet(
-            open ? QStringLiteral(
-                       "color:#7fd99a;font-size:11px;padding:2px 6px;"
-                       "background:#14301f;border-radius:8px;")
-                 : QStringLiteral(
-                       "color:#a8b3c7;font-size:11px;padding:2px 6px;"
-                       "background:#1c2433;border-radius:8px;"));
+        const int sessState = open ? 1 : 0;
+        if (m_lastSessionStyleState != sessState) {
+            m_lastSessionStyleState = sessState;
+            m_sideSessionLabel->setStyleSheet(
+                open ? QStringLiteral(
+                           "color:#7fd99a;font-size:11px;padding:2px 6px;"
+                           "background:#14301f;border-radius:8px;")
+                     : QStringLiteral(
+                           "color:#a8b3c7;font-size:11px;padding:2px 6px;"
+                           "background:#1c2433;border-radius:8px;"));
+        }
         m_sideSessionLabel->setToolTip(TradingSession::hoursDescription(src));
     }
 
@@ -4267,8 +4424,11 @@ void ChartWindow::updateClockAndAdvice()
                     .arg(velZ, 0, 'f', 2));
         }
         m_sideTrendLabel->setText(trend);
-        m_sideTrendLabel->setStyleSheet(
-            QStringLiteral("color:%1;font-size:13px;font-weight:600;").arg(color));
+        if (m_lastTrendStyleColor != color) {
+            m_lastTrendStyleColor = color;
+            m_sideTrendLabel->setStyleSheet(
+                QStringLiteral("color:%1;font-size:13px;font-weight:600;").arg(color));
+        }
     }
 
     if (m_sideHitRateLabel) {

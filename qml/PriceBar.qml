@@ -22,124 +22,69 @@ Window {
     property point clickPos: Qt.point(0, 0)
 
     onXChanged: {
-        if (decisionCardWindow.visible) updateDecisionCardPos()
-        if (alertCardWindow.visible) updateAlertCardPos()
-        if (statusCardWindow.visible) updateStatusCardPos()
-        if (secCardWindow.visible) updateSecCardPos()
+        if (decisionCardLoader.item && decisionCardLoader.item.visible) updateDecisionCardPos()
+        if (alertCardLoader.item && alertCardLoader.item.visible) updateAlertCardPos()
+        if (statusCardLoader.item && statusCardLoader.item.visible) updateStatusCardPos()
+        if (secCardLoader.item && secCardLoader.item.visible) updateSecCardPos()
     }
     onYChanged: {
-        if (decisionCardWindow.visible) updateDecisionCardPos()
-        if (alertCardWindow.visible) updateAlertCardPos()
-        if (statusCardWindow.visible) updateStatusCardPos()
-        if (secCardWindow.visible) updateSecCardPos()
+        if (decisionCardLoader.item && decisionCardLoader.item.visible) updateDecisionCardPos()
+        if (alertCardLoader.item && alertCardLoader.item.visible) updateAlertCardPos()
+        if (statusCardLoader.item && statusCardLoader.item.visible) updateStatusCardPos()
+        if (secCardLoader.item && secCardLoader.item.visible) updateSecCardPos()
     }
     onVisibleChanged: {
         if (!visible) {
-            decisionCardWindow.visible = false
-            alertCardWindow.visible = false
-            statusCardWindow.visible = false
-            secCardWindow.visible = false
+            if (decisionCardLoader.item) decisionCardLoader.item.visible = false
+            if (alertCardLoader.item) alertCardLoader.item.visible = false
+            if (statusCardLoader.item) statusCardLoader.item.visible = false
+            if (secCardLoader.item) secCardLoader.item.visible = false
+            decisionCardUnloadTimer.restart()
+            alertCardUnloadTimer.restart()
+            statusCardUnloadTimer.restart()
+            secCardUnloadTimer.restart()
         }
+    }
+
+    function positionHoverCard(cardWin, anchorItem, minHeight, extraPad) {
+        if (!cardWin || !anchorItem || !anchorItem.visible) return
+        var pt = anchorItem.mapToItem(null, 0, 0)
+        var gx = root.x + pt.x
+        var gy = root.y + pt.y
+        var cardW = cardWin.width
+        var cardH = Math.max(minHeight, cardWin.contentHeight + extraPad)
+        cardWin.height = cardH
+
+        var targetX = gx + (anchorItem.width - cardW) / 2
+        var scrW = (root.screen ? root.screen.desktopAvailableWidth : Screen.desktopAvailableWidth)
+        var scrH = (root.screen ? root.screen.desktopAvailableHeight : Screen.desktopAvailableHeight)
+        if (scrW <= 0) scrW = Screen.width
+        if (scrH <= 0) scrH = Screen.height
+
+        targetX = Math.max(12, Math.min(scrW - cardW - 12, targetX))
+
+        var targetY = gy + anchorItem.height + 6
+        if (targetY + cardH > scrH - 12) {
+            targetY = gy - cardH - 6
+        }
+        cardWin.x = targetX
+        cardWin.y = targetY
     }
 
     function updateDecisionCardPos() {
-        if (!decisionTag.visible) return
-        var pt = decisionTag.mapToItem(null, 0, 0)
-        var gx = root.x + pt.x
-        var gy = root.y + pt.y
-        var cardW = decisionCardWindow.width
-        var cardH = Math.max(80, decisionCardContent.implicitHeight + 24)
-        decisionCardWindow.height = cardH
-
-        var targetX = gx + (decisionTag.width - cardW) / 2
-        var scrW = (root.screen ? root.screen.desktopAvailableWidth : Screen.desktopAvailableWidth)
-        var scrH = (root.screen ? root.screen.desktopAvailableHeight : Screen.desktopAvailableHeight)
-        if (scrW <= 0) scrW = Screen.width
-        if (scrH <= 0) scrH = Screen.height
-
-        targetX = Math.max(12, Math.min(scrW - cardW - 12, targetX))
-
-        var targetY = gy + decisionTag.height + 6
-        if (targetY + cardH > scrH - 12) {
-            targetY = gy - cardH - 6
-        }
-        decisionCardWindow.x = targetX
-        decisionCardWindow.y = targetY
+        positionHoverCard(decisionCardLoader.item, decisionTag, 90, 24)
     }
 
     function updateAlertCardPos() {
-        if (!alertDot.visible) return
-        var pt = alertDot.mapToItem(null, 0, 0)
-        var gx = root.x + pt.x
-        var gy = root.y + pt.y
-        var cardW = alertCardWindow.width
-        var cardH = Math.max(60, alertCardContent.implicitHeight + 24)
-        alertCardWindow.height = cardH
-
-        var targetX = gx + (alertDot.width - cardW) / 2
-        var scrW = (root.screen ? root.screen.desktopAvailableWidth : Screen.desktopAvailableWidth)
-        var scrH = (root.screen ? root.screen.desktopAvailableHeight : Screen.desktopAvailableHeight)
-        if (scrW <= 0) scrW = Screen.width
-        if (scrH <= 0) scrH = Screen.height
-
-        targetX = Math.max(12, Math.min(scrW - cardW - 12, targetX))
-
-        var targetY = gy + alertDot.height + 6
-        if (targetY + cardH > scrH - 12) {
-            targetY = gy - cardH - 6
-        }
-        alertCardWindow.x = targetX
-        alertCardWindow.y = targetY
+        positionHoverCard(alertCardLoader.item, alertDot, 60, 20)
     }
 
     function updateStatusCardPos() {
-        if (!statusDot.visible) return
-        var pt = statusDot.mapToItem(null, 0, 0)
-        var gx = root.x + pt.x
-        var gy = root.y + pt.y
-        var cardW = statusCardWindow.width
-        var cardH = Math.max(70, statusCardContent.implicitHeight + 20)
-        statusCardWindow.height = cardH
-
-        var targetX = gx + (statusDot.width - cardW) / 2
-        var scrW = (root.screen ? root.screen.desktopAvailableWidth : Screen.desktopAvailableWidth)
-        var scrH = (root.screen ? root.screen.desktopAvailableHeight : Screen.desktopAvailableHeight)
-        if (scrW <= 0) scrW = Screen.width
-        if (scrH <= 0) scrH = Screen.height
-
-        targetX = Math.max(12, Math.min(scrW - cardW - 12, targetX))
-
-        var targetY = gy + statusDot.height + 6
-        if (targetY + cardH > scrH - 12) {
-            targetY = gy - cardH - 6
-        }
-        statusCardWindow.x = targetX
-        statusCardWindow.y = targetY
+        positionHoverCard(statusCardLoader.item, statusDot, 70, 20)
     }
 
     function updateSecCardPos() {
-        if (!secTag.visible) return
-        var pt = secTag.mapToItem(null, 0, 0)
-        var gx = root.x + pt.x
-        var gy = root.y + pt.y
-        var cardW = secCardWindow.width
-        var cardH = Math.max(65, secCardContent.implicitHeight + 20)
-        secCardWindow.height = cardH
-
-        var targetX = gx + (secTag.width - cardW) / 2
-        var scrW = (root.screen ? root.screen.desktopAvailableWidth : Screen.desktopAvailableWidth)
-        var scrH = (root.screen ? root.screen.desktopAvailableHeight : Screen.desktopAvailableHeight)
-        if (scrW <= 0) scrW = Screen.width
-        if (scrH <= 0) scrH = Screen.height
-
-        targetX = Math.max(12, Math.min(scrW - cardW - 12, targetX))
-
-        var targetY = gy + secTag.height + 6
-        if (targetY + cardH > scrH - 12) {
-            targetY = gy - cardH - 6
-        }
-        secCardWindow.x = targetX
-        secCardWindow.y = targetY
+        positionHoverCard(secCardLoader.item, secTag, 65, 20)
     }
 
     Timer {
@@ -148,8 +93,12 @@ Window {
         repeat: false
         onTriggered: {
             if (decisionMouse.containsMouse) {
-                updateDecisionCardPos()
-                decisionCardWindow.visible = true
+                decisionCardUnloadTimer.stop()
+                if (!decisionCardLoader.active) decisionCardLoader.active = true
+                if (decisionCardLoader.item) {
+                    updateDecisionCardPos()
+                    decisionCardLoader.item.visible = true
+                }
             }
         }
     }
@@ -158,8 +107,19 @@ Window {
         interval: 180
         repeat: false
         onTriggered: {
-            if (!decisionMouse.containsMouse && !decisionCardMouse.containsMouse) {
-                decisionCardWindow.visible = false
+            if (!decisionMouse.containsMouse && !(decisionCardLoader.item && decisionCardLoader.item.cardHovered)) {
+                if (decisionCardLoader.item) decisionCardLoader.item.visible = false
+                decisionCardUnloadTimer.restart()
+            }
+        }
+    }
+    Timer {
+        id: decisionCardUnloadTimer
+        interval: 2500
+        repeat: false
+        onTriggered: {
+            if (!decisionMouse.containsMouse && !(decisionCardLoader.item && decisionCardLoader.item.visible)) {
+                decisionCardLoader.active = false
             }
         }
     }
@@ -170,8 +130,12 @@ Window {
         repeat: false
         onTriggered: {
             if (alertMouse.containsMouse) {
-                updateAlertCardPos()
-                alertCardWindow.visible = true
+                alertCardUnloadTimer.stop()
+                if (!alertCardLoader.active) alertCardLoader.active = true
+                if (alertCardLoader.item) {
+                    updateAlertCardPos()
+                    alertCardLoader.item.visible = true
+                }
             }
         }
     }
@@ -180,8 +144,19 @@ Window {
         interval: 180
         repeat: false
         onTriggered: {
-            if (!alertMouse.containsMouse && !alertCardMouse.containsMouse) {
-                alertCardWindow.visible = false
+            if (!alertMouse.containsMouse && !(alertCardLoader.item && alertCardLoader.item.cardHovered)) {
+                if (alertCardLoader.item) alertCardLoader.item.visible = false
+                alertCardUnloadTimer.restart()
+            }
+        }
+    }
+    Timer {
+        id: alertCardUnloadTimer
+        interval: 2500
+        repeat: false
+        onTriggered: {
+            if (!alertMouse.containsMouse && !(alertCardLoader.item && alertCardLoader.item.visible)) {
+                alertCardLoader.active = false
             }
         }
     }
@@ -192,8 +167,12 @@ Window {
         repeat: false
         onTriggered: {
             if (statusMouse.containsMouse) {
-                updateStatusCardPos()
-                statusCardWindow.visible = true
+                statusCardUnloadTimer.stop()
+                if (!statusCardLoader.active) statusCardLoader.active = true
+                if (statusCardLoader.item) {
+                    updateStatusCardPos()
+                    statusCardLoader.item.visible = true
+                }
             }
         }
     }
@@ -202,8 +181,19 @@ Window {
         interval: 180
         repeat: false
         onTriggered: {
-            if (!statusMouse.containsMouse && !statusCardMouse.containsMouse) {
-                statusCardWindow.visible = false
+            if (!statusMouse.containsMouse && !(statusCardLoader.item && statusCardLoader.item.cardHovered)) {
+                if (statusCardLoader.item) statusCardLoader.item.visible = false
+                statusCardUnloadTimer.restart()
+            }
+        }
+    }
+    Timer {
+        id: statusCardUnloadTimer
+        interval: 2500
+        repeat: false
+        onTriggered: {
+            if (!statusMouse.containsMouse && !(statusCardLoader.item && statusCardLoader.item.visible)) {
+                statusCardLoader.active = false
             }
         }
     }
@@ -214,8 +204,12 @@ Window {
         repeat: false
         onTriggered: {
             if (secMouse.containsMouse) {
-                updateSecCardPos()
-                secCardWindow.visible = true
+                secCardUnloadTimer.stop()
+                if (!secCardLoader.active) secCardLoader.active = true
+                if (secCardLoader.item) {
+                    updateSecCardPos()
+                    secCardLoader.item.visible = true
+                }
             }
         }
     }
@@ -224,8 +218,19 @@ Window {
         interval: 180
         repeat: false
         onTriggered: {
-            if (!secMouse.containsMouse && !secCardMouse.containsMouse) {
-                secCardWindow.visible = false
+            if (!secMouse.containsMouse && !(secCardLoader.item && secCardLoader.item.cardHovered)) {
+                if (secCardLoader.item) secCardLoader.item.visible = false
+                secCardUnloadTimer.restart()
+            }
+        }
+    }
+    Timer {
+        id: secCardUnloadTimer
+        interval: 2500
+        repeat: false
+        onTriggered: {
+            if (!secMouse.containsMouse && !(secCardLoader.item && secCardLoader.item.visible)) {
+                secCardLoader.active = false
             }
         }
     }
@@ -436,7 +441,7 @@ Window {
 
                 ToolTip.delay: 300
                 ToolTip.visible: pnlMouse.containsMouse
-                ToolTip.text: "本地持仓浮动盈亏（点击展开/关闭模拟交易详情）"
+                ToolTip.text: (bridge && bridge.pnlTooltip.length > 0) ? bridge.pnlTooltip : "本地持仓扣费后净浮动盈亏（点击展开/关闭模拟交易详情）"
 
                 MouseArea {
                     id: pnlMouse
@@ -507,7 +512,8 @@ Window {
                         alertHideTimer.start()
                     }
                     onClicked: {
-                        alertCardWindow.visible = false
+                        if (alertCardLoader.item) alertCardLoader.item.visible = false
+                        alertCardUnloadTimer.restart()
                         bridge.openSettingsWindow()
                     }
                 }
@@ -548,7 +554,8 @@ Window {
                         decisionHideTimer.start()
                     }
                     onClicked: {
-                        decisionCardWindow.visible = false
+                        if (decisionCardLoader.item) decisionCardLoader.item.visible = false
+                        decisionCardUnloadTimer.restart()
                         bridge.openChartWindow()
                     }
                 }
@@ -761,15 +768,25 @@ Window {
         }
     }
 
-    // 悬浮全景决策卡片窗口（彻底解决小尺寸价格条 ToolTip 边界遮挡问题）
-    Window {
-        id: decisionCardWindow
-        flags: Qt.ToolTip | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
-        transientParent: root
-        width: 380
-        height: Math.max(90, decisionCardContent.implicitHeight + 24)
-        color: "transparent"
-        visible: false
+    // 悬浮全景决策卡片窗口（按需 Loader 创建并在关闭后释放，避免常驻 4 个闲置 QQuickWindow）
+    Loader {
+        id: decisionCardLoader
+        objectName: "decisionCardLoader"
+        active: false
+        sourceComponent: decisionCardComponent
+    }
+    Component {
+        id: decisionCardComponent
+        Window {
+            id: decisionCardWindow
+            flags: Qt.ToolTip | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
+            transientParent: root
+            width: 380
+            height: Math.max(90, decisionCardContent.implicitHeight + 24)
+            color: "transparent"
+            visible: false
+            readonly property bool cardHovered: decisionCardMouse.containsMouse
+            readonly property int contentHeight: decisionCardContent.implicitHeight
 
         Rectangle {
             id: decisionCardBg
@@ -1051,16 +1068,27 @@ Window {
             }
         }
     }
+    }
 
     // 悬浮预警状态卡片窗口
-    Window {
-        id: alertCardWindow
-        flags: Qt.ToolTip | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
-        transientParent: root
-        width: 260
-        height: Math.max(60, alertCardContent.implicitHeight + 20)
-        color: "transparent"
-        visible: false
+    Loader {
+        id: alertCardLoader
+        objectName: "alertCardLoader"
+        active: false
+        sourceComponent: alertCardComponent
+    }
+    Component {
+        id: alertCardComponent
+        Window {
+            id: alertCardWindow
+            flags: Qt.ToolTip | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
+            transientParent: root
+            width: 260
+            height: Math.max(60, alertCardContent.implicitHeight + 20)
+            color: "transparent"
+            visible: false
+            readonly property bool cardHovered: alertCardMouse.containsMouse
+            readonly property int contentHeight: alertCardContent.implicitHeight
 
         Rectangle {
             id: alertCardBg
@@ -1120,16 +1148,27 @@ Window {
             }
         }
     }
+    }
 
     // 悬浮网络与数据源状态卡片窗口（解决小尺寸价格条 ToolTip 遮挡问题）
-    Window {
-        id: statusCardWindow
-        flags: Qt.ToolTip | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
-        transientParent: root
-        width: 260
-        height: Math.max(70, statusCardContent.implicitHeight + 20)
-        color: "transparent"
-        visible: false
+    Loader {
+        id: statusCardLoader
+        objectName: "statusCardLoader"
+        active: false
+        sourceComponent: statusCardComponent
+    }
+    Component {
+        id: statusCardComponent
+        Window {
+            id: statusCardWindow
+            flags: Qt.ToolTip | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
+            transientParent: root
+            width: 260
+            height: Math.max(70, statusCardContent.implicitHeight + 20)
+            color: "transparent"
+            visible: false
+            readonly property bool cardHovered: statusCardMouse.containsMouse
+            readonly property int contentHeight: statusCardContent.implicitHeight
 
         Rectangle {
             id: statusCardBg
@@ -1283,16 +1322,27 @@ Window {
             }
         }
     }
+    }
 
     // 悬浮对照基准行情卡片窗口（解决小尺寸价格条 ToolTip 遮挡问题）
-    Window {
-        id: secCardWindow
-        flags: Qt.ToolTip | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
-        transientParent: root
-        width: 270
-        height: Math.max(70, secCardContent.implicitHeight + 20)
-        color: "transparent"
-        visible: false
+    Loader {
+        id: secCardLoader
+        objectName: "secCardLoader"
+        active: false
+        sourceComponent: secCardComponent
+    }
+    Component {
+        id: secCardComponent
+        Window {
+            id: secCardWindow
+            flags: Qt.ToolTip | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
+            transientParent: root
+            width: 270
+            height: Math.max(70, secCardContent.implicitHeight + 20)
+            color: "transparent"
+            visible: false
+            readonly property bool cardHovered: secCardMouse.containsMouse
+            readonly property int contentHeight: secCardContent.implicitHeight
 
         Rectangle {
             id: secCardBg
@@ -1393,6 +1443,7 @@ Window {
                 }
             }
         }
+    }
     }
 
     // 右键上下文菜单
